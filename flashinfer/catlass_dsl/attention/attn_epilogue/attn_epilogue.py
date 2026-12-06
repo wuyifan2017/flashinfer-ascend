@@ -1608,7 +1608,7 @@ def _tiles(t, groups, cores):
     group8_on_32 = groups == 8 and cores == 32
     bypass_raw_x = groups == 8 and (
         (cores in (28, 32) and 128 <= t <= 512) or (cores == 28 and 65 <= t <= 128)
-        or (cores == 32 and t > 672)
+        or (cores == 32 and t >= 528)
     )
     short_bands = (1, 3, 4) if 1 < t <= 16 else ((2, 6) if 16 < t <= 32 else ())
     if group8_on_32 and t == 1:
