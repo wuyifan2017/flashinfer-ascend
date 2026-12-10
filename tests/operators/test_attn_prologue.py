@@ -1,6 +1,7 @@
 """Verify CATLASS Python attention prologue routing and device results."""
 
 from dataclasses import replace
+from weakref import ref
 
 import pytest
 
@@ -20,6 +21,7 @@ def test_attn_prologue_catalog(monkeypatch):
     assert descriptor.compile_mode == CompileMode.JIT
     assert descriptor.graph_capability == GraphCapability.CAPTURE_SAFE
     assert graph_requirements(kernel.kernel_id) == (GraphCapability.CAPTURE_SAFE, ())
+    assert descriptor.graph_replay.validated_kernel_id == kernel.kernel_id
     assert descriptor.source.locator == "catlass_dsl/attention/attn_prologue/attn_prologue.py"
     assert dispatch(
         kernel.smoke_signature, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id
@@ -85,24 +87,33 @@ def _make_attn_prologue_inputs(device, tokens):
     (96, (26, 56), None),
     (96, (28, 56), None),
     (97, None, "_attn_prologue_dt_grouped"),
+    (97, (28, 56), None),
     (128, None, "_attn_prologue_dt128"),
+    (128, (28, 56), None),
     (129, None, "_attn_prologue_dt_grouped"),
+    (129, (28, 56), None),
+    (144, (28, 56), None),
+    (145, (28, 56), None),
     (159, None, "_attn_prologue_dt_grouped"),
     (160, None, "_attn_prologue_dt_grouped"),
     (255, None, "_attn_prologue_dt_grouped"),
     (256, None, "_attn_prologue_dt_grouped"),
     (256, (28, 56), None),
     (257, None, "_attn_prologue_dt_grouped"),
+    (257, (28, 56), None),
     (351, None, "_attn_prologue_dt_grouped"),
     (352, None, "_attn_prologue_dt_grouped"),
     (384, None, "_attn_prologue_dt_grouped"),
     (385, None, "_attn_prologue_dt_grouped"),
+    (385, (28, 56), None),
     (511, None, "_attn_prologue_dt_grouped"),
     (512, None, "_attn_prologue_dt_phased"),
+    (512, (28, 56), None),
     (513, None, "_attn_prologue_dt_grouped"),
     (768, None, "_attn_prologue_dt_phased"),
     (1023, None, "_attn_prologue_dt_grouped"),
     (1024, None, "_attn_prologue_dt_phased"),
+    (1024, (28, 56), None),
     (1025, None, None),
 ))
 def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens, cores, dt_kernel):
@@ -120,15 +131,18 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
     with torch.npu.stream(stream):
         inputs = _make_attn_prologue_inputs(npu_device, tokens)
         prepared = operator.prepare_attn_prologue(*inputs)
-        use_dt = (
-            dt_kernel is not None and (cube, vector) == (32, 64)
-            and torch.npu.get_device_properties(npu_device).name.startswith("Ascend950DT")
-        )
-        if use_dt:
-            assert prepared.kernel_names == (dt_kernel,)
-        else:
-            core = "_attn_prologue_small" if tokens <= 128 else "_attn_prologue_paired"
-            assert prepared.kernel_names == (core,)
+        expected_kernel = "_attn_prologue_small" if tokens <= 128 else "_attn_prologue_paired"
+        if torch.npu.get_device_properties(npu_device).name.startswith("Ascend950DT"):
+            if (cube, vector) == (32, 64) and dt_kernel is not None:
+                expected_kernel = dt_kernel
+            elif cube == 28 and vector >= 56 and (tokens == 128 or 145 <= tokens <= 1024):
+                if tokens == 128:
+                    expected_kernel = "_attn_prologue_dt128"
+                elif tokens >= 256:
+                    expected_kernel = "_attn_prologue_dt_phased"
+                else:
+                    expected_kernel = "_attn_prologue_dt_grouped"
+        assert prepared.kernel_names == (expected_kernel,)
         assert prepared._launches[-1][2] == cube
         output_q = prepared.outputs[0]
         q_rows = (tokens + 15) // 16 * 16
@@ -174,34 +188,44 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-def test_graph_capture_replay_matches_eager(monkeypatch, npu_device):
+@pytest.mark.parametrize("tokens,cube_limit", (
+    (96, None), (256, None), (512, None), (768, None), (1024, None),
+    (128, 28), (257, 28), (512, 28), (897, 28), (1024, 28),
+))
+def test_graph_capture_replay_matches_eager(monkeypatch, npu_device, tokens, cube_limit):
     import torch
 
     from flashinfer.catlass_dsl.attention.attn_prologue import attn_prologue as operator
 
+    if cube_limit is not None:
+        cube, vector = operator._core_counts(npu_device)
+        caps = min(cube, cube_limit), min(vector, 2 * cube_limit)
+        monkeypatch.setattr(operator, "_core_counts", lambda _device: caps)
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    descriptor = get_global_registry().get(ATTN_PROLOGUE_KERNELS[0].kernel_id)
+    runner = get_global_registry().get(ATTN_PROLOGUE_KERNELS[0].kernel_id).runner
     stream = torch.npu.Stream(device=npu_device)
     with torch.npu.stream(stream):
-        inputs = _make_attn_prologue_inputs(npu_device, 96)
-        prepared = descriptor.runner.prepare(*inputs)
+        inputs = _make_attn_prologue_inputs(npu_device, tokens)
+        prepared = runner.prepare(*inputs)
+        assert prepared._queued_launches is not None
+        owner = ref(prepared)
         graph = torch.npu.NPUGraph()
-        with torch.npu.graph(
-            graph, stream=stream, auto_dispatch_capture=False
-        ):
-            captured = descriptor.runner(*inputs)
-        stream.synchronize()
-        assert all(left is right for left, right in zip(captured, prepared.outputs))
+        with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=False):
+            captured = runner(*inputs)
+        assert captured is prepared.outputs
 
+        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:2 * tokens]
         inputs[0].view(torch.uint8).fill_(0x20)
-        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:192]
         cache.fill_(0xA4)
-        expected = operator.attn_prologue(*inputs)
+        expected = runner(*inputs)
+        assert all(a.data_ptr() != b.data_ptr() for a, b in zip(captured, expected, strict=True))
         expected_cache = cache.clone()
         cache.fill_(0xA4)
         graph.replay()
         stream.synchronize()
 
-    for actual, reference in zip(captured, expected, strict=True):
-        assert torch.equal(actual, reference)
+    assert all(torch.equal(a, b) for a, b in zip(captured, expected, strict=True))
     assert torch.equal(cache, expected_cache)
+    del graph, prepared
+    assert owner() is None
+    assert not runner._prepared

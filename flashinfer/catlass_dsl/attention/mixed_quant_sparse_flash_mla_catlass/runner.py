@@ -97,12 +97,16 @@ class CatlassMixedQuantSparseFlashMlaRunner:
         )
 
     def _prepare(self, inputs, options):
-        from .kernels import prepare_run
-
         q, *rest = inputs
+        ori_kv = inputs[1]
+        if ori_kv is None or int(ori_kv.shape[-1]) != 544:
+            raise ValueError(
+                "mixed_quant_sparse_flash_mla only supports 544-byte ori_kv records"
+            )
+        from .kernels import prepare_run_records
         run_options = dict(options)
         quant_mode = run_options.pop("quant_mode")
-        self._prepared = prepare_run(q, quant_mode, **dict(zip(
+        self._prepared = prepare_run_records(q, quant_mode, **dict(zip(
             (
                 "ori_kv",
                 "cmp_kv",

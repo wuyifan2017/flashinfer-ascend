@@ -1,10 +1,12 @@
 """Backend-independent declaration for ascendc.mixed_quant_sparse_flash_mla_catlass.
 
-The operator consumes paged quantized KV records: the original (windowed) branch
-uses 608-byte FP8 records, the compressed branch uses 320-byte FP4 records. Both
-block tables address 128-token pages, and the sparse indices select the top-k
-compressed tokens per query row. Sinks are FP32 per head. The reviewed contract
-covers a TND query of ``[T, 64, 512]`` with a compressed ratio of two.
+The operator consumes paged quantized KV records. The original (windowed) branch
+accepts the 544-byte FP8 group32 records of the deployed models; the compressed
+branch accepts 320-byte FP4 group16 records and may be omitted, which selects the
+SWA / ORI_SPARSE routes. Both block tables address token pages of any size. The
+sparse indices select the top-k compressed tokens per query row. Sinks are
+optional FP32 per head. Queries are TND or BSND with 1..128 heads and an
+arbitrary token count, which covers Prefill, Decode and Draft.
 """
 
 from flashinfer.operators.definition import OperatorDefinition
@@ -17,9 +19,11 @@ TENSOR_SHAPES = (
     ("CmpPages", "Page", "KvHeads", "CmpRecordBytes"),
 )
 
-MASK_MODES = (0, 4)
+MASK_MODES = (0, 3, 4)
 QUANT_MODES = (1,)
-CMP_RATIOS = (1, 2)
+ORI_RECORD_BYTES = (544,)
+CMP_RECORD_BYTES = (320,)
+MAX_HEADS = 128
 
 OPERATOR = OperatorDefinition(
     name="mixed_quant_sparse_flash_mla_catlass",
@@ -40,66 +44,128 @@ def _dtype(tensor):
 def _contract(q, ori_kv, cmp_kv, cmp_sparse_indices, ori_block_table,
               cmp_block_table, cu_seqlens_q, seqused_q, seqused_cmp_kv, sinks,
               quantization, attributes):
-    """Validate the reviewed TND/paged contract before any output allocation."""
-    if len(q.shape) != 3 or q.shape[-1] != 512 or q.shape[1] != 64:
-        return "mixed-quant sparse MLA requires q [T, 64, 512]"
-    if int(q.shape[0]) % 32:
-        return "mixed-quant sparse MLA requires a query token count multiple of 32"
-    if _dtype(q) != "bfloat16":
-        return "mixed-quant sparse MLA requires bfloat16 queries"
+    """Validate the public contract before any output allocation."""
+    if len(q.shape) not in (3, 4) or int(q.shape[-1]) != 512:
+        return "mixed-quant sparse MLA requires q [T, N1, 512] or [B, S1, N1, 512]"
+    heads = int(q.shape[1] if len(q.shape) == 3 else q.shape[2])
+    if not 1 <= heads <= MAX_HEADS:
+        return "mixed-quant sparse MLA requires 1..%d query heads" % MAX_HEADS
+    if _dtype(q) not in ("bfloat16", "float16"):
+        return "mixed-quant sparse MLA requires bfloat16 or float16 queries"
     if ori_kv is None:
         return "mixed-quant sparse MLA requires original KV records"
-    if len(ori_kv.shape) != 4 or ori_kv.shape[-2] != 1 or ori_kv.shape[-1] != 608:
-        return "original KV requires paged 608-byte records [pages, 128, 1, 608]"
-    if _dtype(ori_kv) != "uint8" or int(ori_kv.shape[1]) != 128:
-        return "original KV requires uint8 records on 128-token pages"
-    if cmp_kv is None:
-        return "mixed-quant sparse MLA requires compressed KV records"
-    if len(cmp_kv.shape) != 4 or cmp_kv.shape[-2] != 1 or cmp_kv.shape[-1] != 320:
-        return "compressed KV requires paged 320-byte records [pages, 128, 1, 320]"
-    if _dtype(cmp_kv) != "uint8" or int(cmp_kv.shape[1]) != 128:
-        return "compressed KV requires uint8 records on 128-token pages"
-    if cmp_sparse_indices is None:
-        return "mixed-quant sparse MLA requires compressed sparse indices"
-    if _dtype(cmp_sparse_indices) != "int32" or len(cmp_sparse_indices.shape) != 2:
-        return "compressed sparse indices require int32 [T, topk]"
-    if int(cmp_sparse_indices.shape[0]) != int(q.shape[0]):
-        return "compressed sparse indices require one row per query token"
-    if sinks is None or _dtype(sinks) != "float32" or tuple(sinks.shape) != (64,):
-        return "sinks require float32 [64]"
-    if ori_block_table is None or cmp_block_table is None:
-        return "paged KV requires both original and compressed block tables"
-    if _dtype(ori_block_table) != "int32" or len(ori_block_table.shape) != 2:
-        return "block tables require int32 [batch, pages]"
-    if _dtype(cmp_block_table) != "int32" or len(cmp_block_table.shape) != 2:
-        return "block tables require int32 [batch, pages]"
-    if cu_seqlens_q is None or seqused_q is None:
-        return "TND queries require cu_seqlens_q and seqused_q"
+    if (
+        len(ori_kv.shape) != 4
+        or ori_kv.shape[-2] != 1
+        or int(ori_kv.shape[-1]) not in ORI_RECORD_BYTES
+    ):
+        return "original KV requires paged 544-byte records [pages, page, 1, 544]"
+    if _dtype(ori_kv) != "uint8" or int(ori_kv.shape[1]) < 1:
+        return "original KV requires uint8 records on token pages"
+    if cmp_kv is not None:
+        if (
+            len(cmp_kv.shape) != 4
+            or cmp_kv.shape[-2] != 1
+            or int(cmp_kv.shape[-1]) not in CMP_RECORD_BYTES
+        ):
+            return "compressed KV requires paged 320-byte records [pages, page, 1, 320]"
+        if _dtype(cmp_kv) != "uint8" or int(cmp_kv.shape[1]) < 1:
+            return "compressed KV requires uint8 records on token pages"
+    else:
+        if cmp_sparse_indices is not None:
+            return "compressed sparse indices require compressed KV"
+        if attributes["cmp_mask_mode"] != 0:
+            return "cmp_mask_mode must be 0 without compressed KV"
+    if attributes["layout_q"] not in ("TND", "BSND"):
+        return "mixed-quant sparse MLA requires TND or BSND queries"
+    if attributes["layout_kv"] not in ("TND", "BSND", "PA_BBND"):
+        return "mixed-quant sparse MLA requires TND, BSND or PA_BBND KV"
+    if attributes["layout_q"] == "TND":
+        if len(q.shape) != 3:
+            return "TND query layout requires q [T1, N1, 512]"
+        if cu_seqlens_q is None and seqused_q is None:
+            return "TND queries require cu_seqlens_q or seqused_q"
+        batch = (
+            int(cu_seqlens_q.numel()) - 1
+            if cu_seqlens_q is not None
+            else int(seqused_q.numel())
+        )
+        total_rows = int(q.shape[0])
+    else:
+        if len(q.shape) != 4:
+            return "BSND query layout requires q [B, S1, N1, 512]"
+        batch = int(q.shape[0])
+        total_rows = batch * int(q.shape[1])
+    if cmp_sparse_indices is not None:
+        if _dtype(cmp_sparse_indices) != "int32" or len(cmp_sparse_indices.shape) != 2:
+            return "compressed sparse indices require int32 [T, topk]"
+        if int(cmp_sparse_indices.shape[0]) != total_rows:
+            return "compressed sparse indices require one row per query token"
+    if sinks is not None:
+        if _dtype(sinks) != "float32" or tuple(sinks.shape) != (heads,):
+            return "sinks require float32 [%d]" % heads
+    if attributes["layout_kv"] == "PA_BBND":
+        if ori_block_table is None:
+            return "paged KV requires an original block table"
+        if _dtype(ori_block_table) != "int32" or len(ori_block_table.shape) != 2:
+            return "block tables require int32 [batch, pages]"
+        if int(ori_block_table.shape[0]) != batch:
+            return "original block table batch mismatch"
+        if cmp_kv is not None:
+            if cmp_block_table is None:
+                return "paged KV requires a compressed block table"
+            if _dtype(cmp_block_table) != "int32" or len(cmp_block_table.shape) != 2:
+                return "block tables require int32 [batch, pages]"
+            if int(cmp_block_table.shape[0]) != batch:
+                return "compressed block table batch mismatch"
     for name, tensor, length in (
-        ("cu_seqlens_q", cu_seqlens_q, int(ori_block_table.shape[0]) + 1),
-        ("seqused_q", seqused_q, int(ori_block_table.shape[0])),
-        ("seqused_cmp_kv", seqused_cmp_kv, int(ori_block_table.shape[0])),
+        ("cu_seqlens_q", cu_seqlens_q, batch + 1),
+        ("seqused_q", seqused_q, batch),
+        ("seqused_cmp_kv", seqused_cmp_kv, batch),
     ):
         if tensor is None:
             continue
         if _dtype(tensor) != "int32" or tuple(tensor.shape) != (length,):
-            return name + " requires int32 [batch] metadata"
-    if attributes["layout_q"] != "TND" or attributes["layout_kv"] != "PA_BBND":
-        return "mixed-quant sparse MLA requires TND queries and PA_BBND KV"
+            return name + " requires int32 [%d] metadata" % length
     if quantization["quant_mode"] not in QUANT_MODES:
         return "mixed-quant sparse MLA implements quant_mode=1"
-    if quantization["cmp_ratio"] not in CMP_RATIOS:
-        return "cmp_ratio must be 1 or 2"
-    if attributes["ori_mask_mode"] not in MASK_MODES or attributes["cmp_mask_mode"] != 0:
+    if int(quantization["cmp_ratio"]) < 1:
+        return "cmp_ratio must be positive"
+    if (
+        attributes["ori_mask_mode"] not in MASK_MODES
+        or attributes["cmp_mask_mode"] not in (0, 3)
+    ):
         return "unsupported original/compressed mask mode"
-    if attributes["topk_value_mode"] != 1:
-        return "mixed-quant sparse MLA implements topk_value_mode=1"
+    # 压缩侧 causal(3) 同时适用于全量/causal 原始侧(3)与滑窗原始侧(4)：稀疏 topk
+    # 已决定参与列，kernel 的批量记录路径对两者等价。
+    if attributes["cmp_mask_mode"] == 3 and attributes["ori_mask_mode"] not in (3, 4):
+        return "cmp_mask_mode=3 requires ori_mask_mode=3 or 4"
+    if attributes["ori_mask_mode"] == 4 and (
+        attributes["ori_win_left"] < 0 or attributes["ori_win_right"] < 0
+    ):
+        return "ori_mask_mode=4 requires non-negative window bounds"
+    if attributes["topk_value_mode"] not in (1, 2):
+        return "mixed-quant sparse MLA implements topk_value_mode=1/2"
     if attributes["rope_head_dim"] != 64:
         return "mixed-quant sparse MLA implements rope_head_dim=64"
     scale = attributes["softmax_scale"]
     if scale is not None and not scale > 0:
         return "softmax_scale must be positive"
     return "supported"
+
+
+def _query_rows(q, layout_q):
+    """有效 query 行数：TND 为 T，BSND 为 B*S1。"""
+    if str(layout_q) == "TND":
+        return int(q.shape[0])
+    return int(q.shape[0]) * int(q.shape[1])
+
+
+def _flatten_query_indices(indices, total_rows):
+    """BSND 的稀疏索引常按 [B,S1,1,topk] 给出；统一压成 [B*S1, topk]。"""
+    if indices is None or indices.dim() <= 2:
+        return indices
+    return indices.reshape(total_rows, int(indices.shape[-1]))
 
 
 def _arguments(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
@@ -130,6 +196,7 @@ def metadata_reason(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         cu_seqlens_q, seqused_q, seqused_cmp_kv, sinks,
         dict(quant_mode=int(quant_mode), cmp_ratio=int(cmp_ratio)),
         dict(ori_mask_mode=int(ori_mask_mode), cmp_mask_mode=int(cmp_mask_mode),
+             ori_win_left=int(ori_win_left), ori_win_right=int(ori_win_right),
              layout_q=str(layout_q), layout_kv=str(layout_kv),
              softmax_scale=None if softmax_scale is None else float(softmax_scale),
              rope_head_dim=int(rope_head_dim),
@@ -159,6 +226,9 @@ def _mqsfm(q, ori_kv, cmp_kv=None, ori_sparse_indices=None, cmp_sparse_indices=N
         rope_head_dim=int(rope_head_dim),
         topk_value_mode=int(topk_value_mode),
     )
+    total_rows = _query_rows(q, attributes["layout_q"])
+    ori_sparse_indices = _flatten_query_indices(ori_sparse_indices, total_rows)
+    cmp_sparse_indices = _flatten_query_indices(cmp_sparse_indices, total_rows)
     tensors = _arguments(
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
@@ -204,6 +274,9 @@ def _mqsfm_meta(q, ori_kv, cmp_kv=None, ori_sparse_indices=None,
     """Allocate the query-shaped output from metadata only."""
     import torch
 
+    total_rows = _query_rows(q, layout_q)
+    ori_sparse_indices = _flatten_query_indices(ori_sparse_indices, total_rows)
+    cmp_sparse_indices = _flatten_query_indices(cmp_sparse_indices, total_rows)
     reason = metadata_reason(
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,

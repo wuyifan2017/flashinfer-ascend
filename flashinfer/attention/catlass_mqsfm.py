@@ -45,18 +45,23 @@ def mixed_quant_sparse_flash_mla_catlass(
 ):
     """Run mixed-quantized sparse MLA on Ascend950 with CATLASS.
 
-    ``q`` is a TND bfloat16 ``[T, 64, 512]`` tensor with ``T`` a multiple of 32.
-    ``ori_kv`` holds paged 608-byte original KV records and ``cmp_kv`` holds
-    paged 320-byte FP4 compressed records; both use 128-token pages and one KV
-    head. ``cmp_sparse_indices`` selects the compressed top-k tokens per query
-    row. The original branch is addressed by ``ori_block_table`` with an optional
-    sliding window (``ori_mask_mode=4`` plus ``ori_win_left``/``ori_win_right``);
-    the compressed branch uses ``cmp_block_table``. ``sinks`` is FP32 per head.
-    ``cmp_ratio`` is 1 or 2, ``quant_mode`` is 1, and the SDPA scale defaults to
+    ``q`` is a TND ``bfloat16``/``float16`` ``[T, N1, 512]`` tensor with ``N1``
+    in 1..128 and an arbitrary token count. ``ori_kv`` holds paged 544-byte
+    original KV records and ``cmp_kv`` holds paged 320-byte FP4 compressed
+    records; both are ``uint8`` records addressed by token pages of any size
+    (1..1024) and one KV head. ``cmp_sparse_indices`` selects the compressed
+    top-k tokens per query row (``int32 [T, topk]``). The original branch is
+    addressed by ``ori_block_table`` with an optional sliding window
+    (``ori_mask_mode=4`` plus ``ori_win_left``/``ori_win_right``); the
+    compressed branch uses ``cmp_block_table``. ``sinks`` is FP32 per head.
+    ``cmp_ratio`` is >= 1, ``quant_mode`` is 1, and the SDPA scale defaults to
     ``512 ** -0.5``.
 
-    The result is a fresh query-shaped tensor and unsupported metadata fails at
-    dispatch before allocation. The registered runner is ``CAPTURE_SAFE``:
+    The result is a query-shaped tensor taken from a per-shape round-robin pool
+    of 4 buffers (graph-capture friendly): consecutive calls on the same shape
+    rotate through the pool, so callers that must retain more than four results
+    need to clone. Unsupported metadata fails at dispatch before allocation.
+    The registered runner is ``CAPTURE_SAFE``:
     prepare it with fixed argument addresses via
     ``get_global_registry().get(kernel_id).runner.prepare(...)`` before a
     caller-owned ``torch.npu.graph`` capture, then invoke the same call inside

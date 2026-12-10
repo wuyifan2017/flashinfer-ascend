@@ -2,6 +2,7 @@
 
 from functools import lru_cache, partial
 from importlib.metadata import PackageNotFoundError, version
+from weakref import WeakValueDictionary
 
 from flashinfer import config
 from flashinfer.catlass_dsl._launcher import PreparedLaunch
@@ -48,42 +49,37 @@ def _prepare_function():
 
 class CatlassPythonAttnPrologueRunner:
     def __init__(self, _descriptor):
-        self._prepared = None
-        self._inputs = None
-        self._norm_eps = None
+        self._prepared = WeakValueDictionary()
 
     @staticmethod
-    def _same_inputs(expected, actual):
-        return expected is not None and len(expected) == len(actual) and all(
-            left is right for left, right in zip(expected, actual)
-        )
+    def _key(stream, inputs, norm_eps):
+        return stream.device, stream.stream_id, norm_eps, tuple(map(id, inputs))
 
     def prepare(
         self, x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
-        norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache, *,
-        norm_eps=1e-6,
+        norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache, *, norm_eps=1e-6,
     ):
-        """Compile and bind one fixed input set before graph capture."""
+        """Prepare a caller-owned plan on the stream that will capture it."""
         if config.jit_disabled():
             raise RuntimeError("CATLASS Python requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")
-        prepare_attn_prologue = _prepare_function()
 
         import torch
         import torch_npu
 
         if not isinstance(x, torch.Tensor) or x.device.type != "npu":
             raise ValueError("Attention prologue requires NPU inputs")
-        if torch_npu.npu.is_current_stream_capturing():
-            raise RuntimeError("prepare attention prologue outside graph capture")
         inputs = (
             x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
             norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache,
         )
         with torch.npu.device(x.device):
-            self._prepared = prepare_attn_prologue(*inputs, norm_eps=norm_eps)
-        self._inputs = inputs
-        self._norm_eps = norm_eps
-        return self._prepared
+            if torch_npu.npu.is_current_stream_capturing():
+                raise RuntimeError("prepare attention prologue outside graph capture")
+            plan = _prepare_function()(*inputs, norm_eps=norm_eps)
+            # Keep Python tensor identities valid for as long as the caller owns the plan.
+            plan._graph_inputs = inputs
+            self._prepared[self._key(plan._stream, inputs, norm_eps)] = plan
+        return plan
 
     def __call__(
         self, x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
@@ -91,8 +87,6 @@ class CatlassPythonAttnPrologueRunner:
     ):
         if config.jit_disabled():
             raise RuntimeError("CATLASS Python requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")
-        prepare_attn_prologue = _prepare_function()
-
         import torch
         import torch_npu
 
@@ -103,21 +97,10 @@ class CatlassPythonAttnPrologueRunner:
             norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache,
         )
         with torch.npu.device(x.device):
-            matching = (
-                self._same_inputs(self._inputs, inputs)
-                and self._norm_eps == norm_eps
-                and self._prepared is not None
-            )
             if torch_npu.npu.is_current_stream_capturing():
-                if not matching or torch.npu.current_stream(x.device) != self._prepared._stream:
-                    raise RuntimeError(
-                        "attention prologue must be prepared on the capture stream "
-                        "before graph capture"
-                    )
-                return self._prepared.run()
-            if matching and torch.npu.current_stream(x.device) == self._prepared._stream:
-                return self._prepared.run()
-            self._prepared = prepare_attn_prologue(*inputs, norm_eps=norm_eps)
-            self._inputs = inputs
-            self._norm_eps = norm_eps
-            return self._prepared.run()
+                key = self._key(torch.npu.current_stream(x.device), inputs, norm_eps)
+                plan = self._prepared.get(key)
+                if plan is None:
+                    raise RuntimeError("prepare attention prologue on the capture stream before capture")
+                return plan.run()
+            return _prepare_function()(*inputs, norm_eps=norm_eps).run()

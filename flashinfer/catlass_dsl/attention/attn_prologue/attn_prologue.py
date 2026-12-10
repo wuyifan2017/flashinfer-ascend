@@ -611,7 +611,8 @@ def _load_rope_tables(sin, cos, sin_ptr, cos_ptr, start, live):
 
 @tla.jit
 def _apply_dt_paired_rope(q, sin, cos, sin_ptr, cos_ptr, buffer, ready, free, table_mutex,
-                         output_mutex, block, blocks, cols, bm, bn, aiv: tla.Constexpr[int], valid_tokens=None, reverse: tla.Constexpr[bool] = False):
+                         output_mutex, block, blocks: tla.Constexpr[int], cols: tla.Constexpr[int], bm, bn,
+                         aiv: tla.Constexpr[int], valid_tokens=None, reverse: tla.Constexpr[bool] = False):
     # A padded tile still consumes and returns all Cube credits.
     row = aiv * bm
     live = bm
@@ -623,11 +624,20 @@ def _apply_dt_paired_rope(q, sin, cos, sin_ptr, cos_ptr, buffer, ready, free, ta
     _load_rope_tables(sin, cos, sin_ptr, cos_ptr, row, live)
     table_mutex.unlock(pipe=tla.pipes.MTE2)
     table_mutex.lock(pipe=tla.pipes.VECTOR)
-    for wave in tla.range(cols // blocks):
-        nt = block + ((cols // blocks - 1 - wave) if reverse else wave) * blocks
+    columns = _dt_columns_for_block(block, blocks, cols)
+    for wave in tla.range(columns):
+        nt = block + ((columns - 1 - wave) if reverse else wave) * blocks
         _rotate_q_bf16(q, sin_ptr, cos_ptr, buffer, ready, free, output_mutex, nt * bn, bn, live, row, aiv,
                        valid_tokens is not None)
     table_mutex.unlock(pipe=tla.pipes.VECTOR)
+
+
+@tla.jit
+def _dt_columns_for_block(block, blocks: tla.Constexpr[int], cols: tla.Constexpr[int]):
+    columns = cols // blocks
+    if tla.const_expr(cols % blocks != 0):
+        columns += tla.Int32(block < cols % blocks)
+    return columns
 
 
 @tla.jit
@@ -1439,6 +1449,7 @@ def _load_dt_l0(
 @tla.jit
 def _dt_projection_matmul(
     a, b, sa, sb, dst, mt, nt, c_ptr, workspace, gates,
+    panel_n: tla.Constexpr[int] = 112, panel_k: tla.Constexpr[int] = 1024,
 ):
     """Full-K L0C accumulation in projection buffers owned by the caller."""
     n = dst.origin_shape[1]
@@ -1446,16 +1457,18 @@ def _dt_projection_matmul(
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
     data, scales, pa0, pa1, pb0, pb1 = workspace
     am0, bm0, am1, bm1, aa0, bb0, aa1, bb1 = gates
-    a0, a1 = (data, data + 131072)
-    b0 = data + 262144
-    b1 = b0 + 114688
-    sa0, sa1 = (scales, scales + 4096)
-    sb0 = scales + 8192
-    sb1 = sb0 + 3584
-    la = tla.make_layout_with_tag((m, 1024), fp8, tla.arch.zN)
-    lb = tla.make_layout_with_tag((1024, n), fp8, tla.arch.nZ)
-    lsa = tla.make_layout_with_tag((m, 32), e8m0, tla.arch.zZMxScale)
-    lsb = tla.make_layout_with_tag((32, n), e8m0, tla.arch.nNMxScale)
+    a_bytes = 128 * panel_k
+    b_bytes = panel_n * panel_k
+    a0, a1 = (data, data + a_bytes)
+    b0 = data + 2 * a_bytes
+    b1 = b0 + b_bytes
+    sa0, sa1 = (scales, scales + a_bytes // 32)
+    sb0 = scales + 2 * (a_bytes // 32)
+    sb1 = sb0 + b_bytes // 32
+    la = tla.make_layout_with_tag((m, panel_k), fp8, tla.arch.zN)
+    lb = tla.make_layout_with_tag((panel_k, n), fp8, tla.arch.nZ)
+    lsa = tla.make_layout_with_tag((m, panel_k // 32), e8m0, tla.arch.zZMxScale)
+    lsb = tla.make_layout_with_tag((panel_k // 32, n), e8m0, tla.arch.nNMxScale)
     al0 = tla.make_tensor(a0, la)
     al1 = tla.make_tensor(a1, la)
     bl0 = tla.make_tensor(b0, lb)
@@ -1467,22 +1480,23 @@ def _dt_projection_matmul(
     l0a_layout = tla.make_layout_with_tag((m, 256), fp8, tla.arch.zN)
     l0b_layout = tla.make_layout_with_tag((256, n), fp8, tla.arch.nZ)
     l0c = tla.make_tensor_like(c_ptr, dst)
-    _prefetch_dt_projection(a, b, sa, sb, al0, bl0, sal0, sbl0, am0, bm0, mt, nt, 0, 128, 112, 1024, False)
-    for kt in tla.range(5):
+    _prefetch_dt_projection(a, b, sa, sb, al0, bl0, sal0, sbl0, am0, bm0, mt, nt, 0, 128, panel_n, panel_k, False)
+    k_tiles = 5120 // panel_k
+    for kt in tla.range(k_tiles):
         phase = kt % 2
         if phase == 0:
             am0.lock(pipe=tla.pipes.MTE1)
             bm0.lock(pipe=tla.pipes.MTE1)
-            if kt + 1 < 5:
+            if kt + 1 < k_tiles:
                 _prefetch_dt_projection(
-                    a, b, sa, sb, al1, bl1, sal1, sbl1, am1, bm1, mt, nt, kt + 1, 128, 112, 1024, True,
+                    a, b, sa, sb, al1, bl1, sal1, sbl1, am1, bm1, mt, nt, kt + 1, 128, panel_n, panel_k, True,
                 )
         else:
             am1.lock(pipe=tla.pipes.MTE1)
             bm1.lock(pipe=tla.pipes.MTE1)
-            if kt + 1 < 5:
+            if kt + 1 < k_tiles:
                 _prefetch_dt_projection(
-                    a, b, sa, sb, al0, bl0, sal0, sbl0, am0, bm0, mt, nt, kt + 1, 128, 112, 1024, True,
+                    a, b, sa, sb, al0, bl0, sal0, sbl0, am0, bm0, mt, nt, kt + 1, 128, panel_n, panel_k, True,
                 )
         a_lo = tla.make_tensor(pa0, l0a_layout)
         a_hi = tla.make_tensor(pa1, l0a_layout)
@@ -1492,12 +1506,12 @@ def _dt_projection_matmul(
         bt = tla.make_tensor(b0 if phase == 0 else b1, lb)
         sat = tla.make_tensor(sa0 if phase == 0 else sa1, lsa)
         sbt = tla.make_tensor(sb0 if phase == 0 else sb1, lsb)
-        for pair in tla.range_constexpr(2):
+        for pair in tla.range_constexpr(panel_k // 512):
             lo, hi = (2 * pair, 2 * pair + 1)
             _load_dt_l0(a_lo, b_lo, at, bt, sat, sbt, aa0, bb0, m, n, 256, lo, lo)
             _load_dt_l0(a_hi, b_hi, at, bt, sat, sbt, aa1, bb1, m, n, 256, hi, hi)
             _multiply_pair(l0c, a_lo, b_lo, aa0, bb0, kt == 0 and pair == 0, 2)
-            unit_flag = 3 if kt + 1 == 5 and hi + 1 == 4 else 2
+            unit_flag = 3 if kt + 1 == k_tiles and hi + 1 == panel_k // 256 else 2
             _multiply_pair(l0c, a_hi, b_hi, aa1, bb1, False, unit_flag)
         if phase == 0:
             am0.unlock(pipe=tla.pipes.MTE1)
@@ -1511,7 +1525,7 @@ def _dt_projection_matmul(
 @tla.jit
 def _finish_dt_kv(
     projections: tla.Tensor, gamma_kv: tla.Tensor, sin: tla.Tensor, cos: tla.Tensor, indices: tla.Tensor,
-    cache: tla.Tensor, worker, loading, writing, arena=None,
+    cache: tla.Tensor, worker, loading, writing, arena=None, workers: tla.Constexpr[int] = 32,
 ):
     arena_bytes = tla.recast_ptr(arena, dtype=tla.UInt8)
     src_ptr = tla.recast_ptr(arena_bytes, dtype=tla.BFloat16)
@@ -1523,7 +1537,7 @@ def _finish_dt_kv(
     sine = _ub_row(sin_local, 64)
     cosine = _ub_row(cos_local, 64)
     _use_instruction_saturation()
-    for task in tla.range(worker, 2 * indices.origin_shape[0], 64):
+    for task in tla.range(worker, 2 * indices.origin_shape[0], 2 * workers):
         row = task // 2
         slot = indices[row]
         nonnegative = slot >= tla.Int64(0)
@@ -1724,6 +1738,19 @@ def _finish_qr_split(
 
 
 @tla.jit
+def _finish_ready_qr(
+    projections, qr, qr8, sqr, worker, workers: tla.Constexpr[int], loading, writing,
+    arena, gamma, gamma_gate, rows: tla.Constexpr[int] = 4, live=None,
+):
+    aligned = projections.origin_shape[0]
+    if tla.const_expr(live is not None):
+        aligned = (live + 15) // 16 * 16
+    for task in tla.range(worker, aligned // rows, workers):
+        _finish_qr_split(projections, qr, qr8, sqr, task, loading, writing, arena,
+                         None, None, gamma, gamma_gate, rows=rows, live=live)
+
+
+@tla.jit
 def _write_dt_q_tile(dst, tile, nt, half_accum, exchange, free=None, aiv: tla.Constexpr[int]=-1):
     if nt % 4 != 3:
         tla.copy(dst, tile, tla.params.CopyL0C2DstParams(unit_flag=0),
@@ -1843,20 +1870,24 @@ def _qb_n128_tile(
 
 @tla.jit
 def _project_dt_first_matrix(
-    x, weight, sx, scale, projections, accum, workspace, gates, acc_mutex, projection_head, single_tile: tla.Constexpr[bool] = False,
+    x, weight, sx, scale, projections, accum, workspace, gates, acc_mutex, projection_head,
+    single_tile: tla.Constexpr[bool] = False,
+    panel_n: tla.Constexpr[int] = 112, panel_k: tla.Constexpr[int] = 1024,
 ):
     block = tla.arch.block_idx()
     blocks = tla.arch.block_num()
-    tasks = (projections.origin_shape[0] + 128 - 1) // 128 * 16
+    n_tiles = 1792 // panel_n
+    tasks = (projections.origin_shape[0] + 128 - 1) // 128 * n_tiles
     if tla.const_expr(single_tile and projection_head is not None):
         if block >= tasks:
             tla.cross_core_set_flag(projection_head, tla.pipes.FIX)
     for task in tla.range(block, tasks, blocks):
-        mt, nt = (task // 16, task % 16)
-        projected = tla.tile_view(projections, tla.make_shape(128, 112), tla.make_coord(mt, nt))
+        mt, nt = (task // n_tiles, task % n_tiles)
+        projected = tla.tile_view(projections, tla.make_shape(128, panel_n), tla.make_coord(mt, nt))
         acc_mutex.lock(pipe=tla.pipes.CUBE)
         first = _dt_projection_matmul(
             x, weight, sx, scale, projected, mt, nt, accum, workspace, gates,
+            panel_n=panel_n, panel_k=panel_k,
         )
         acc_mutex.unlock(pipe=tla.pipes.CUBE)
         if tla.const_expr(projection_head is not None):
@@ -1903,7 +1934,7 @@ def _prefetch_group_qr(a0, a1, gm_a0, gm_a1, live, start: tla.Constexpr[int], wi
 @tla.jit
 def _qb_ring_dt_single(
     weight, scale, nt, cols, blocks, resident, accumulators, l0, l1, gates, qr_suffix=None, scale_tail=None,
-    second_ready=None, rows=128, bn: tla.Constexpr[int] = 128,
+    second_ready=None, rows=128, bn: tla.Constexpr[int] = 128, first_nt=None, next_nt=None,
 ):
     """The leading K=256 can enter L0 while the rest arrives."""
     a0, sa0 = resident
@@ -1915,13 +1946,15 @@ def _qb_ring_dt_single(
     lb = tla.make_layout_with_tag((256, bn), tla.Float8E4M3FN, tla.arch.nZ)
     lb0 = tla.make_layout_with_tag((128, bn), tla.Float8E4M3FN, tla.arch.nZ)
     ls = tla.make_layout_with_tag((8, bn), tla.Float8E8M0, tla.arch.nNMxScale)
+    first = tla.arch.block_idx() if first_nt is None else first_nt
+    following = nt + blocks if next_nt is None else next_nt
     for kt in tla.range_constexpr(10):
         if tla.const_expr(kt * 128 == 256):
-            if nt == tla.arch.block_idx():
+            if nt == first:
                 second_ready.lock(pipe=tla.pipes.MTE1)
                 second_ready.unlock(pipe=tla.pipes.MTE1)
         if tla.const_expr(kt * 128 == 640):
-            if nt == tla.arch.block_idx():
+            if nt == first:
                 qr_suffix.lock(pipe=tla.pipes.MTE1)
                 qr_suffix.unlock(pipe=tla.pipes.MTE1)
         panel_index = kt // 2
@@ -1943,9 +1976,9 @@ def _qb_ring_dt_single(
         )
         slot_gate.unlock(pipe=tla.pipes.MTE1)
         if tla.const_expr(kt % 2 == 1):
-            if nt + blocks < cols:
+            if 0 <= following and following < cols:
                 _prefetch_packed_qb(
-                    weight, scale, panel, panel_scale, lb, slot_gate, nt + blocks, panel_index, bn, 256,
+                    weight, scale, panel, panel_scale, lb, slot_gate, following, panel_index, bn, 256,
                 )
         bg.lock(pipe=tla.pipes.CUBE)
         ag0.lock(pipe=tla.pipes.CUBE)
@@ -1958,6 +1991,7 @@ def _qb_ring_dt_single(
 def _qb_single_m_tile(
     weight, scale, q, nt, cols, blocks, resident, accum, l0, l1, gates, rope_buffer, exchange, free,
     accumulator_gate, qr_suffix=None, scale_tail=None, second_ready=None, live=None, bn: tla.Constexpr[int] = 128,
+    first_nt=None, next_nt=None,
 ):
     rows = 128
     if tla.const_expr(live is not None):
@@ -1969,7 +2003,7 @@ def _qb_single_m_tile(
     accumulator_gate.lock(pipe=tla.pipes.CUBE)
     _qb_ring_dt_single(
         weight, scale, nt, cols, blocks, resident, c0, l0, l1, gates, qr_suffix, scale_tail,
-        second_ready, rows, bn,
+        second_ready, rows, bn, first_nt, next_nt,
     )
     accumulator_gate.unlock(pipe=tla.pipes.CUBE)
     accumulator_gate.lock(pipe=tla.pipes.FIX)
@@ -1987,6 +2021,7 @@ def _attn_prologue_dt128(
     weight: tla.Tensor, sqr: tla.Tensor, sw: tla.Tensor, sin: tla.Tensor, cos: tla.Tensor, q: tla.Tensor,
     projections: tla.Tensor, gamma_qr: tla.Tensor, gamma_kv: tla.Tensor, indices: tla.Tensor,
     qr: tla.Tensor, sqr_output: tla.Tensor, cache: tla.Tensor,
+    cube_blocks: tla.Constexpr[int],
 ):
     """Read one full 128-row ND MXFP8 tile on the DT block grid."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
@@ -2033,7 +2068,7 @@ def _attn_prologue_dt128(
         _copy_weight(first_weight, first_scale, w0, sw0, weight0, block % 16, 0, 112, 1024, True)
         _project_dt_first_matrix(
             x, first_weight, sx, first_scale, projections, accum, first_workspace, gates, acc_mutex,
-            first_prefix_global, True,
+            first_prefix_global if cube_blocks == 32 else None, True,
         )
         # AIC must finish reading projection inputs before MTE2 overwrites its L1.
         l1_reuse = tla.mutex('projection_to_qb_l1', id=15)
@@ -2042,8 +2077,9 @@ def _attn_prologue_dt128(
         tla.cross_core_set_flag(projected_global, tla.pipes.FIX)
         tla.cross_core_wait_flag(projected_global, tla.pipes.FIX)
         tla.cross_core_set_flag(projected_local, tla.pipes.FIX)
-        tla.cross_core_wait_flag(first_prefix_global, tla.pipes.MTE2)
-        tla.cross_core_set_flag(first_prefix_local, tla.pipes.MTE2)
+        if tla.const_expr(cube_blocks == 32):
+            tla.cross_core_wait_flag(first_prefix_global, tla.pipes.MTE2)
+            tla.cross_core_set_flag(first_prefix_local, tla.pipes.MTE2)
         l1_reuse.lock(pipe=tla.pipes.MTE2)
         qb_layout = tla.make_layout_with_tag((256, 256), fp8, tla.arch.nZ)
         qb_scale_layout = tla.make_layout_with_tag((8, 256), e8m0, tla.arch.nNMxScale)
@@ -2076,15 +2112,16 @@ def _attn_prologue_dt128(
         _prefetch_qr_tile(a0, gm_a0, 640, 640)
         qr_suffix.unlock(pipe=tla.pipes.MTE2)
         held_a.lock(pipe=tla.pipes.MTE1)
-        for wave in tla.range(2):
+        for wave in tla.range((128 + 2 * cube_blocks - 1) // (2 * cube_blocks)):
             for bank in tla.range_constexpr(2):
-                nt = block + (wave * 2 + bank) * 32
-                _qb_single_m_tile(
-                    weight, sw, q, nt, 128, 32, (a0, sa0), accum + bank * 128 * 256,
-                    (a0_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
-                    (a0_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
-                    qb_c_gates[bank], qr_suffix, tail0, l1_reuse, bn=256,
-                )
+                nt = block + (wave * 2 + bank) * cube_blocks
+                if tla.const_expr(128 % cube_blocks == 0) or nt < 128:
+                    _qb_single_m_tile(
+                        weight, sw, q, nt, 128, cube_blocks, (a0, sa0), accum + bank * 128 * 256,
+                        (a0_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
+                        (a0_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
+                        qb_c_gates[bank], qr_suffix, tail0, l1_reuse, bn=256,
+                    )
         held_a.unlock(pipe=tla.pipes.MTE1)
     with tla.vector():
         _use_instruction_saturation()
@@ -2093,22 +2130,29 @@ def _attn_prologue_dt128(
         gamma_gate.lock(pipe=tla.pipes.MTE2)
         tla.copy(_ub_row(early_gamma, 1280), _ub_row(gamma_qr.ptr, 1280))
         gamma_gate.unlock(pipe=tla.pipes.MTE2)
-        tla.cross_core_wait_flag(first_prefix_local, tla.pipes.MTE2)
         sub = tla.arch.sub_block_idx()
         worker = block * 2 + sub
         loading = tla.mutex('norm_input', id=0)
         writing = tla.mutex('norm_output', id=1)
         qr_writes = (writing, tla.mutex('qr_tail_write', id=11))
-        _finish_qr_split(
-            projections, qr, qr8, sqr_output, worker, loading, qr_writes, rope_bf16,
-            (qr_prefix_global, qr_prefix_local), (qr_tail_global, qr_tail_local), early_gamma, gamma_gate,
-            projected_local, 2,
-        )
+        if tla.const_expr(cube_blocks == 32):
+            tla.cross_core_wait_flag(first_prefix_local, tla.pipes.MTE2)
+            _finish_qr_split(
+                projections, qr, qr8, sqr_output, worker, loading, qr_writes, rope_bf16,
+                (qr_prefix_global, qr_prefix_local), (qr_tail_global, qr_tail_local), early_gamma, gamma_gate,
+                projected_local, 2,
+            )
+        else:
+            tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
+            _finish_ready_qr(projections, qr, qr8, sqr_output, worker, 2 * cube_blocks, loading,
+                             qr_writes, rope_bf16, early_gamma, gamma_gate, rows=2)
+            _publish_vector_panel(qr_prefix_local)
+            _publish_vector_panel(qr_tail_local)
         if block % 2 == 0:
             kv_worker = block // 2 * 2 + sub
             _finish_dt_kv(
                 projections, gamma_kv, sin, cos, indices, cache, 2 * kv_worker + 1, loading, writing,
-                rope_bf16,
+                rope_bf16, cube_blocks,
             )
         elif sub == 0:
             # The RoPE sine buffer held QR gamma until Vector released it.
@@ -2116,7 +2160,7 @@ def _attn_prologue_dt128(
             gamma_gate.unlock(pipe=tla.pipes.MTE2)
             _apply_dt_paired_rope(
                 q, sin, cos, sin_ptr, cos_ptr, rope_bf16, exchange, exchange_next, table_mutex,
-                output_mutex, block, 32, 128, 128, 256, 0,
+                output_mutex, block, cube_blocks, 128, 128, 256, 0,
             )
 
 
@@ -2150,6 +2194,7 @@ def _attn_prologue_dt_grouped(
     projections: tla.Tensor, gamma_qr: tla.Tensor, gamma_kv: tla.Tensor, indices: tla.Tensor,
     qr: tla.Tensor, sqr_output: tla.Tensor, cache: tla.Tensor,
     groups: tla.Constexpr[int], padded: tla.Constexpr[bool], single_tail: tla.Constexpr[bool],
+    cube_blocks: tla.Constexpr[int],
 ):
     """Process 256-row groups directly from ND MXFP8 activations."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
@@ -2192,6 +2237,9 @@ def _attn_prologue_dt_grouped(
     first_prefix_local = tla.cross_flag('projected_head_ready', mode=2)
     l1_reuse = tla.mutex('projection_to_qb_l1', id=15)
     vector_group_reuse = tla.mutex('vector_group_reuse', id=13)
+    qa_panel_n = 128 if cube_blocks == 28 else 112
+    qa_panel_k = 512 if cube_blocks == 28 else 1024
+    qa_left_bytes = 2 * 128 * qa_panel_k
     with tla.cube():
         for group in tla.range_constexpr(groups):
             tail = padded and group + 1 == groups
@@ -2209,19 +2257,21 @@ def _attn_prologue_dt_grouped(
                       else _dt256_rows(q, group, 32768))
             tile_projections = _dt256_rows(projections, group, 1792, work_rows)
             first_workspace = (a_ptr, sa_ptr, a0_l0_ptr, a1_l0_ptr, b_l0_ptr, b_l0_ptr + 32768)
-            weight_layout = tla.make_layout_with_tag((1024, 112), fp8, tla.arch.nZ)
-            scale_layout = tla.make_layout_with_tag((32, 112), e8m0, tla.arch.nNMxScale)
-            w0 = tla.make_tensor(a_ptr + 262144, weight_layout)
-            sw0 = tla.make_tensor(sa_ptr + 8192, scale_layout)
+            weight_layout = tla.make_layout_with_tag((qa_panel_k, qa_panel_n), fp8, tla.arch.nZ)
+            scale_layout = tla.make_layout_with_tag((qa_panel_k // 32, qa_panel_n), e8m0, tla.arch.nNMxScale)
+            w0 = tla.make_tensor(a_ptr + qa_left_bytes, weight_layout)
+            sw0 = tla.make_tensor(sa_ptr + qa_left_bytes // 32, scale_layout)
             if tla.const_expr(group > 0):
                 l1_reuse.lock(pipe=tla.pipes.MTE2)
-            _copy_weight(first_weight, first_scale, w0, sw0, weight0, block % 16, 0, 112, 1024, True)
+            _copy_weight(first_weight, first_scale, w0, sw0, weight0, block % (1792 // qa_panel_n), 0,
+                         qa_panel_n, qa_panel_k, True)
             if tla.const_expr(group > 0):
                 l1_reuse.unlock(pipe=tla.pipes.MTE2)
             _project_dt_first_matrix(
                 tile_x, first_weight, tile_sx, first_scale,
                 _dt256_live_rows(projections, group, live, 1792) if tail else tile_projections,
-                accum, first_workspace, gates, acc_mutex, first_prefix_global, tail,
+                accum, first_workspace, gates, acc_mutex,
+                first_prefix_global if cube_blocks == 32 else None, tail, panel_n=qa_panel_n, panel_k=qa_panel_k,
             )
             # AIC must finish reading projection inputs before MTE2 overwrites its L1.
             l1_reuse.lock(pipe=tla.pipes.MTE1)
@@ -2229,8 +2279,9 @@ def _attn_prologue_dt_grouped(
             tla.cross_core_set_flag(projected_global, tla.pipes.FIX)
             tla.cross_core_wait_flag(projected_global, tla.pipes.FIX)
             tla.cross_core_set_flag(projected_local, tla.pipes.FIX)
-            tla.cross_core_wait_flag(first_prefix_global, tla.pipes.MTE2)
-            tla.cross_core_set_flag(first_prefix_local, tla.pipes.MTE2)
+            if tla.const_expr(cube_blocks == 32):
+                tla.cross_core_wait_flag(first_prefix_global, tla.pipes.MTE2)
+                tla.cross_core_set_flag(first_prefix_local, tla.pipes.MTE2)
             l1_reuse.lock(pipe=tla.pipes.MTE2)
             qb_layout = tla.make_layout_with_tag((256, 128), fp8, tla.arch.nZ)
             qb_scale_layout = tla.make_layout_with_tag((8, 128), e8m0, tla.arch.nNMxScale)
@@ -2272,22 +2323,23 @@ def _attn_prologue_dt_grouped(
             _prefetch_group_qr(a0, a1, gm_a0, gm_a1, live, 640, 640, tail, single)
             qr_suffix.unlock(pipe=tla.pipes.MTE2)
             held_a.lock(pipe=tla.pipes.MTE1)
-            for wave in tla.range(4):
+            for wave in tla.range((256 + 2 * cube_blocks - 1) // (2 * cube_blocks)):
                 for bank in tla.range_constexpr(2):
-                    nt = block + (wave * 2 + bank) * 32
-                    if tla.const_expr(single):
-                        _qb_single_m_tile(
-                            weight, sw, tile_q, nt, 256, 32, (a0, sa0), accum + bank * 2 * 128 * 128,
-                            (a0_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr), (a0_slots, b_slots, qb_gates),
-                            rope_bf16, exchange, exchange_next, qb_c_gates[bank], qr_suffix, tail0, l1_reuse, live,
-                        )
-                    else:
-                        _qb_n128_tile(
-                            weight, sw, tile_q, nt, 256, 32, (a0, a1, sa0, sa1), accum + bank * 2 * 128 * 128,
-                            (a0_l0_ptr, a1_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
-                            (a0_slots, a1_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
-                            qb_c_gates[bank], qr_suffix, scale_tail, l1_reuse, live if tail else None,
-                        )
+                    nt = block + (wave * 2 + bank) * cube_blocks
+                    if tla.const_expr(256 % cube_blocks == 0) or nt < 256:
+                        if tla.const_expr(single):
+                            _qb_single_m_tile(
+                                weight, sw, tile_q, nt, 256, cube_blocks, (a0, sa0), accum + bank * 2 * 128 * 128,
+                                (a0_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr), (a0_slots, b_slots, qb_gates),
+                                rope_bf16, exchange, exchange_next, qb_c_gates[bank], qr_suffix, tail0, l1_reuse, live,
+                            )
+                        else:
+                            _qb_n128_tile(
+                                weight, sw, tile_q, nt, 256, cube_blocks, (a0, a1, sa0, sa1), accum + bank * 2 * 128 * 128,
+                                (a0_l0_ptr, a1_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
+                                (a0_slots, a1_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
+                                qb_c_gates[bank], qr_suffix, scale_tail, l1_reuse, live if tail else None,
+                            )
             held_a.unlock(pipe=tla.pipes.MTE1)
             if tla.const_expr(group + 1 < groups):
                 # Consume the final two RoPE free credits before entering the next group.
@@ -2322,27 +2374,34 @@ def _attn_prologue_dt_grouped(
             gamma_gate.lock(pipe=tla.pipes.MTE2)
             tla.copy(_ub_row(early_gamma, 1280), _ub_row(gamma_qr.ptr, 1280))
             gamma_gate.unlock(pipe=tla.pipes.MTE2)
-            tla.cross_core_wait_flag(first_prefix_local, tla.pipes.MTE2)
             sub = tla.arch.sub_block_idx()
             worker = block * 2 + sub
             loading = tla.mutex('norm_input', id=0)
             writing = tla.mutex('norm_output', id=1)
             qr_writes = (writing, tla.mutex('qr_tail_write', id=11))
-            if not tail or worker * 4 < (live + 15) // 16 * 16:
-                _finish_qr_split(
-                    tile_projections, tile_qr, tile_qr8, tile_sqr_output, worker, loading, qr_writes, rope_bf16,
-                    (qr_prefix_global, qr_prefix_local), (qr_tail_global, qr_tail_local), early_gamma, gamma_gate,
-                    projected_local, live=live if tail else None,
-                )
+            if tla.const_expr(cube_blocks == 32):
+                tla.cross_core_wait_flag(first_prefix_local, tla.pipes.MTE2)
+                if not tail or worker * 4 < (live + 15) // 16 * 16:
+                    _finish_qr_split(
+                        tile_projections, tile_qr, tile_qr8, tile_sqr_output, worker, loading, qr_writes, rope_bf16,
+                        (qr_prefix_global, qr_prefix_local), (qr_tail_global, qr_tail_local), early_gamma, gamma_gate,
+                        projected_local, live=live if tail else None,
+                    )
+                else:
+                    tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
+                    _publish_vector_panel(qr_prefix_local)
+                    _publish_vector_panel(qr_tail_local)
             else:
                 tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
+                _finish_ready_qr(tile_projections, tile_qr, tile_qr8, tile_sqr_output, worker, 2 * cube_blocks,
+                                 loading, qr_writes, rope_bf16, early_gamma, gamma_gate, live=live if tail else None)
                 _publish_vector_panel(qr_prefix_local)
                 _publish_vector_panel(qr_tail_local)
             if block % 2 == 0:
                 kv_worker = block // 2 * 2 + sub
                 _finish_dt_kv(
                     tile_projections, gamma_kv, tile_sin, tile_cos, tile_indices, cache, 2 * kv_worker + 1, loading, writing,
-                    rope_bf16,
+                    rope_bf16, cube_blocks,
                 )
             elif block % 4 == 3:
                 # The RoPE sine buffer held QR gamma until Vector released it.
@@ -2351,12 +2410,12 @@ def _attn_prologue_dt_grouped(
                 if sub == 0:
                     _apply_dt_paired_rope(
                         tile_q, tile_sin, tile_cos, sin_ptr, cos_ptr, rope_bf16, exchange, exchange_next, table_mutex,
-                        output_mutex, block, 32, 256, 128, 128, 0, live if tail else None,
+                        output_mutex, block, cube_blocks, 256, 128, 128, 0, live if tail else None,
                     )
                 elif tla.const_expr(not single):
                     _apply_dt_paired_rope(
                         tile_q, tile_sin, tile_cos, sin_ptr, cos_ptr, rope_bf16, exchange, exchange_next, table_mutex,
-                        output_mutex, block, 32, 256, 128, 128, 1, live if tail else None,
+                        output_mutex, block, cube_blocks, 256, 128, 128, 1, live if tail else None,
                     )
             if tla.const_expr(group + 1 < groups):
                 _publish_vector_panel(group_done_local)
@@ -2372,9 +2431,10 @@ def _attn_prologue_dt_phased(
     weight: tla.Tensor, sqr: tla.Tensor, sw: tla.Tensor, sin: tla.Tensor, cos: tla.Tensor, q: tla.Tensor,
     projections: tla.Tensor, gamma_qr: tla.Tensor, gamma_kv: tla.Tensor, indices: tla.Tensor,
     qr: tla.Tensor, sqr_output: tla.Tensor, cache: tla.Tensor,
-    groups: tla.Constexpr[int],
+    groups: tla.Constexpr[int], cube_blocks: tla.Constexpr[int],
+    padded: tla.Constexpr[bool], single_tail: tla.Constexpr[bool],
 ):
-    """Overlap QR preparation and QB for complete 256-row groups."""
+    """Overlap QR preparation and QB across full groups and a final partial group."""
     fp8, e8m0 = (tla.Float8E4M3FN, tla.Float8E8M0)
     # Both projections reuse the same L1 arena. The initial layout stages X and QA/KV weights.
     a_ptr = tla.allocate(491520, fp8, tla.AddressSpace.l1, 512)
@@ -2413,26 +2473,44 @@ def _attn_prologue_dt_phased(
         tla.cross_flag("group0_qr_global", mode=0), tla.cross_flag("group1_qr_global", mode=0),
         tla.cross_flag("group2_qr_global", mode=0), tla.cross_flag("group3_qr_global", mode=0),
     )
+    projected_global = tla.cross_flag("phased_projected_global", mode=0)
+    projected_local = tla.cross_flag("phased_projected_local", mode=2)
+    columns = _dt_columns_for_block(block, cube_blocks, 256)
+    qr_workers = cube_blocks // 4 * 6
+    # A 256-row group has two M tiles. Fourteen N tiles give one projection per 28-block grid.
+    qa_panel_n = 128 if cube_blocks == 28 else 112
+    # The smaller K panel keeps both sets of packed weights and scales in the same L1 arena.
+    qa_panel_k = 512 if cube_blocks == 28 else 1024
+    qa_left_bytes = 2 * 128 * qa_panel_k
     with tla.cube():
         first_workspace = (a_ptr, sa_ptr, a0_l0_ptr, a1_l0_ptr, b_l0_ptr, b_l0_ptr + 32768)
-        w0 = tla.make_tensor(a_ptr + 262144, tla.make_layout_with_tag((1024, 112), fp8, tla.arch.nZ))
-        sw0 = tla.make_tensor(sa_ptr + 8192, tla.make_layout_with_tag((32, 112), e8m0, tla.arch.nNMxScale))
+        w0 = tla.make_tensor(a_ptr + qa_left_bytes, tla.make_layout_with_tag((qa_panel_k, qa_panel_n), fp8, tla.arch.nZ))
+        sw0 = tla.make_tensor(sa_ptr + qa_left_bytes // 32, tla.make_layout_with_tag((qa_panel_k // 32, qa_panel_n), e8m0, tla.arch.nNMxScale))
         for group in tla.range_constexpr(groups):
+            tail = padded and group + 1 == groups
+            live = x.origin_shape[0] - group * 256 if tail else 256
             if tla.const_expr(group > 0):
                 l1_reuse.lock(pipe=tla.pipes.MTE2)
-            _copy_weight(first_weight, first_scale, w0, sw0, weight0, block % 16, 0, 112, 1024, True)
+            _copy_weight(first_weight, first_scale, w0, sw0, weight0, block % (1792 // qa_panel_n), 0, qa_panel_n, qa_panel_k, True)
             if tla.const_expr(group > 0):
                 l1_reuse.unlock(pipe=tla.pipes.MTE2)
             _project_dt_first_matrix(
-                _dt256_rows(x, group, 5120), first_weight, _dt256_scale_rows(sx, group, 160), first_scale,
-                _dt256_rows(projections, group, 1792), accum, first_workspace, gates, acc_mutex, None,
+                _dt256_live_rows(x, group, live, 5120), first_weight, _dt256_scale_rows(sx, group, 160), first_scale,
+                _dt256_live_rows(projections, group, live, 1792), accum, first_workspace, gates, acc_mutex, None, tail,
+                panel_n=qa_panel_n, panel_k=qa_panel_k,
             )
             l1_reuse.lock(pipe=tla.pipes.MTE1)
             l1_reuse.unlock(pipe=tla.pipes.MTE1)
-        tla.sync_all()
+            # Release each QR group once every Cube finishes writing its projection.
+            tla.cross_core_set_flag(projected_global, tla.pipes.FIX)
+            tla.cross_core_wait_flag(projected_global, tla.pipes.FIX)
+            tla.cross_core_set_flag(projected_local, tla.pipes.FIX)
         qb_layout = tla.make_layout_with_tag((256, 128), fp8, tla.arch.nZ)
         qb_scale_layout = tla.make_layout_with_tag((8, 128), e8m0, tla.arch.nNMxScale)
         for group in tla.range_constexpr(groups):
+            tail = padded and group + 1 == groups
+            single = tail and single_tail
+            live = x.origin_shape[0] - group * 256 if tail else 256
             l1_reuse.lock(pipe=tla.pipes.MTE2)
             if tla.const_expr(group == 0):
                 # Later groups start with the QB panel left by the previous group.
@@ -2442,9 +2520,9 @@ def _attn_prologue_dt_phased(
                     _prefetch_packed_qb(weight, sw, panel, scale, qb_layout, qb_gates[stage], block, stage, 128, 256)
             _relay_vector_panel(qr_local[group], qr_global[group])
             tla.cross_core_wait_flag(qr_global[group], tla.pipes.MTE2)
-            tile_qr8 = _dt256_rows(qr8, group, 1280)
+            tile_qr8 = _dt256_rows(qr8, group, 1280, 128 if single else 256)
             tile_sqr = _dt256_scale_rows(sqr, group, 40)
-            tile_q = _dt256_rows(q, group, 32768)
+            tile_q = _dt256_live_rows(q, group, (live + 15) // 16 * 16, 32768)
             qr_layout = tla.make_layout_with_tag((128, 1280), fp8, tla.arch.zN)
             gm_a0 = tla.make_tensor(tile_qr8.ptr, qr_layout)
             gm_a1 = tla.make_tensor(tile_qr8.ptr + 163840, qr_layout)
@@ -2458,33 +2536,46 @@ def _attn_prologue_dt_phased(
             tail1 = tla.make_tensor(sa_ptr + 7680, mxe)
             held_a.lock(pipe=tla.pipes.MTE2)
             tla.copy(sa0, tla.tile_view(tile_sqr, shape, tla.make_coord(0, 0)))
-            tla.copy(sa1, tla.tile_view(tile_sqr, shape, tla.make_coord(1, 0)))
-            _prefetch_qr_pair(a0, a1, gm_a0, gm_a1, 0, 256)
+            if tla.const_expr(not single):
+                tla.copy(sa1, tla.tile_view(tile_sqr, shape, tla.make_coord(1, 0)))
+            _prefetch_group_qr(a0, a1, gm_a0, gm_a1, live, 0, 256, tail, single)
             held_a.unlock(pipe=tla.pipes.MTE2)
-            _prefetch_qr_pair(a0, a1, gm_a0, gm_a1, 256, 384)
+            _prefetch_group_qr(a0, a1, gm_a0, gm_a1, live, 256, 384, tail, single)
             l1_reuse.unlock(pipe=tla.pipes.MTE2)
             qr_suffix.lock(pipe=tla.pipes.MTE2)
             tla.copy(tail0, tla.tile_view(tile_sqr, shape, tla.make_coord(0, 1)))
-            tla.copy(tail1, tla.tile_view(tile_sqr, shape, tla.make_coord(1, 1)))
-            _prefetch_qr_pair(a0, a1, gm_a0, gm_a1, 640, 640)
+            if tla.const_expr(not single):
+                tla.copy(tail1, tla.tile_view(tile_sqr, shape, tla.make_coord(1, 1)))
+            _prefetch_group_qr(a0, a1, gm_a0, gm_a1, live, 640, 640, tail, single)
             qr_suffix.unlock(pipe=tla.pipes.MTE2)
             held_a.lock(pipe=tla.pipes.MTE1)
             # Reverse both the QB tiles and their RoPE consumers on alternating groups.
-            for wave in tla.range(4):
+            for wave in tla.range((columns + 1) // 2):
                 for bank in tla.range_constexpr(2):
                     column = wave * 2 + bank
-                    if tla.const_expr(group % 2 == 0):
-                        nt = block + column * 32
-                        first, next_nt = block, nt + 32
-                    else:
-                        nt = block + (7 - column) * 32
-                        first, next_nt = block + 224, nt - 32
-                    _qb_n128_tile(
-                        weight, sw, tile_q, nt, 256, 32, (a0, a1, sa0, sa1), accum + bank * 32768,
-                        (a0_l0_ptr, a1_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
-                        (a0_slots, a1_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
-                        qb_c_gates[bank], qr_suffix, (tail0, tail1), l1_reuse, first_nt=first, next_nt=next_nt,
-                    )
+                    if tla.const_expr(256 % cube_blocks == 0) or column < columns:
+                        if tla.const_expr(group % 2 == 0):
+                            nt = block + column * cube_blocks
+                            first, next_nt = block, nt + cube_blocks
+                        else:
+                            first = block + (columns - 1) * cube_blocks
+                            nt = first - column * cube_blocks
+                            next_nt = nt - cube_blocks
+                        if tla.const_expr(single):
+                            _qb_single_m_tile(
+                                weight, sw, tile_q, nt, 256, cube_blocks, (a0, sa0), accum + bank * 32768,
+                                (a0_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr), (a0_slots, b_slots, qb_gates),
+                                rope_bf16, exchange, exchange_next, qb_c_gates[bank], qr_suffix, tail0,
+                                l1_reuse, live, first_nt=first, next_nt=next_nt,
+                            )
+                        else:
+                            _qb_n128_tile(
+                                weight, sw, tile_q, nt, 256, cube_blocks, (a0, a1, sa0, sa1), accum + bank * 32768,
+                                (a0_l0_ptr, a1_l0_ptr, b_l0_ptr), (b_ptr, sb_ptr),
+                                (a0_slots, a1_slots, b_slots, qb_gates), rope_bf16, exchange, exchange_next,
+                                qb_c_gates[bank], qr_suffix, (tail0, tail1), l1_reuse, live if tail else None,
+                                first_nt=first, next_nt=next_nt,
+                            )
             held_a.unlock(pipe=tla.pipes.MTE1)
             if tla.const_expr(group + 1 < groups):
                 if block % 4 == 3:
@@ -2505,24 +2596,32 @@ def _attn_prologue_dt_phased(
             gamma_gate.lock(pipe=tla.pipes.MTE2)
             tla.copy(_ub_row(gamma, 1280), _ub_row(gamma_qr.ptr, 1280))
             gamma_gate.unlock(pipe=tla.pipes.MTE2)
-        tla.sync_all()
         if block % 4 != 3:
             for group in tla.range_constexpr(groups):
-                tile_projections = _dt256_rows(projections, group, 1792)
-                tile_qr = _dt256_rows(qr, group, 1280)
-                tile_qr8 = _dt256_rows(qr8, group, 1280)
-                tile_scale = _dt256_rows(sqr_output, group, 20)
-                _finish_qr_split(tile_projections, tile_qr, tile_qr8, tile_scale, worker, loading, qr_writes,
-                                 rope_bf16, None, None, gamma, gamma_gate)
-                if worker < 16:
-                    _finish_qr_split(tile_projections, tile_qr, tile_qr8, tile_scale, worker + 48, loading,
-                                     qr_writes, rope_bf16, None, None, gamma, gamma_gate)
+                tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
+                tail = padded and group + 1 == groups
+                single = tail and single_tail
+                live = x.origin_shape[0] - group * 256 if tail else 256
+                work_rows = 128 if single else 256
+                tile_projections = _dt256_rows(projections, group, 1792, work_rows)
+                tile_qr = _dt256_rows(qr, group, 1280, work_rows)
+                tile_qr8 = _dt256_rows(qr8, group, 1280, work_rows)
+                tile_scale = _dt256_rows(sqr_output, group, 20, work_rows)
+                workers = (live + 15) // 16 * 4
+                if not tail or worker < workers:
+                    _finish_qr_split(tile_projections, tile_qr, tile_qr8, tile_scale, worker, loading, qr_writes,
+                                     rope_bf16, None, None, gamma, gamma_gate, live=live if tail else None)
+                if worker + qr_workers < workers:
+                    _finish_qr_split(tile_projections, tile_qr, tile_qr8, tile_scale, worker + qr_workers, loading,
+                                     qr_writes, rope_bf16, None, None, gamma, gamma_gate, live=live if tail else None)
                 _publish_vector_panel(qr_local[group])
                 if block % 2 == 0:
                     kv_worker = block // 2 * 2 + sub
                     _finish_dt_kv(
-                        tile_projections, gamma_kv, _dt256_rows(sin, group, 64), _dt256_rows(cos, group, 64),
-                        _dt256_indices(indices, group, 256), cache, 2 * kv_worker + 1, loading, writing, rope_bf16,
+                        tile_projections, gamma_kv, _dt256_live_rows(sin, group, live, 64),
+                        _dt256_live_rows(cos, group, live, 64), _dt256_indices(indices, group, live),
+                        cache, 2 * kv_worker + 1, loading, writing, rope_bf16,
+                        cube_blocks,
                     )
                 vector_group_reuse.lock(pipe=tla.pipes.MTE3)
                 vector_group_reuse.unlock(pipe=tla.pipes.MTE3)
@@ -2530,16 +2629,23 @@ def _attn_prologue_dt_phased(
                 vector_group_reuse.unlock(pipe=tla.pipes.MTE2)
         else:
             for group in tla.range_constexpr(groups):
+                tla.cross_core_wait_flag(projected_local, tla.pipes.MTE2)
                 _publish_vector_panel(qr_local[group])
             for group in tla.range_constexpr(groups):
-                tile_q = _dt256_rows(q, group, 32768)
-                tile_sin, tile_cos = _dt256_rows(sin, group, 64), _dt256_rows(cos, group, 64)
+                tail = padded and group + 1 == groups
+                single = tail and single_tail
+                live = x.origin_shape[0] - group * 256 if tail else 256
+                tile_q = _dt256_live_rows(q, group, (live + 15) // 16 * 16, 32768)
+                tile_sin = _dt256_live_rows(sin, group, live, 64)
+                tile_cos = _dt256_live_rows(cos, group, live, 64)
                 if sub == 0:
                     _apply_dt_paired_rope(tile_q, tile_sin, tile_cos, sin_ptr, cos_ptr, rope_bf16, exchange, exchange_next,
-                                          table_mutex, output_mutex, block, 32, 256, 128, 128, 0, reverse=group % 2 == 1)
-                else:
+                                          table_mutex, output_mutex, block, cube_blocks, 256, 128, 128, 0,
+                                          valid_tokens=live if tail else None, reverse=group % 2 == 1)
+                elif tla.const_expr(not single):
                     _apply_dt_paired_rope(tile_q, tile_sin, tile_cos, sin_ptr, cos_ptr, rope_bf16, exchange, exchange_next,
-                                          table_mutex, output_mutex, block, 32, 256, 128, 128, 1, reverse=group % 2 == 1)
+                                          table_mutex, output_mutex, block, cube_blocks, 256, 128, 128, 1,
+                                          valid_tokens=live if tail else None, reverse=group % 2 == 1)
                 vector_group_reuse.lock(pipe=tla.pipes.MTE3)
                 vector_group_reuse.unlock(pipe=tla.pipes.MTE3)
                 vector_group_reuse.lock(pipe=tla.pipes.MTE2)
@@ -2589,9 +2695,12 @@ def _dt_workspace_rows(tokens):
     return (tokens + 127) // 128 * 128
 
 
-def _use_dt_pipeline(tokens):
+def _use_dt_pipeline(tokens, cube_blocks):
     # Compile 950DT tiles only in the tuned range. Other shapes share the runtime loop.
-    return 97 <= tokens <= 1024
+    if cube_blocks == 32:
+        return 97 <= tokens <= 1024
+    # On the 28-block grid the grouped path pays off once the second M tile exceeds 16 rows.
+    return cube_blocks == 28 and (tokens == 128 or 145 <= tokens <= 1024)
 
 
 @lru_cache(maxsize=128)
@@ -2636,14 +2745,14 @@ def _bind(tensors, contracts):
     return {name: _bind_tensor(tensor, contracts[name]) for name, tensor in tensors.items()}
 
 
-def _launch_specs(tokens, *, fused=False):
+def _launch_specs(tokens, *, fused=False, cube_blocks=32):
     first = ("x8", "wa", "sx_mx", "sa")
     finish = ("qr8", "wb", "sqr_mx", "sb", "sin", "cos", "q", "projections",
               "gamma_qr", "gamma_kv", "index", "qr", "sqr", "cache")
     if fused:
         if tokens == 128:
             core = _attn_prologue_dt128
-        elif tokens > 256 and tokens % 256 == 0:
+        elif (cube_blocks == 28 and tokens >= 256) or (tokens > 256 and tokens % 256 == 0):
             core = _attn_prologue_dt_phased
         else:
             core = _attn_prologue_dt_grouped
@@ -2656,20 +2765,23 @@ def _use_small_qb(tokens, cube_blocks):
     return 81 <= tokens <= 96 and cube_blocks == _SMALL_QB_CUBE_BLOCKS
 
 
-def _artifacts(bindings, specs, tokens, device_index=None, *, small_qb, collect_errors=False):
+def _artifacts(bindings, specs, tokens, device_index=None, *, small_qb, cube_blocks, collect_errors=False):
     errors = []
     artifacts = []
     with _COMPILE_LOCK:
         for kernel, operands in specs:
             if kernel is _attn_prologue_small:
                 specialization = (small_qb,)
-            elif kernel in (_attn_prologue_paired, _attn_prologue_dt128):
+            elif kernel is _attn_prologue_paired:
                 specialization = ()
+            elif kernel is _attn_prologue_dt128:
+                specialization = (cube_blocks,)
             elif kernel is _attn_prologue_dt_phased:
-                specialization = (tokens // 256,)
+                tail = tokens % 256
+                specialization = ((tokens + 255) // 256, cube_blocks, tail != 0, 0 < tail <= 128)
             elif kernel is _attn_prologue_dt_grouped:
                 tail = tokens % 256
-                specialization = ((tokens + 255) // 256, tail != 0, 0 < tail <= 128)
+                specialization = ((tokens + 255) // 256, tail != 0, 0 < tail <= 128, cube_blocks)
             else:
                 raise ValueError(f"unexpected attention prologue kernel: {kernel}")
             # CATLASS 2.3 pins the lazily loaded executor to one NPU.
@@ -2692,13 +2804,13 @@ def compile_for_contract(tokens, *, cube_blocks=_SMALL_QB_CUBE_BLOCKS, dt=False)
     """Compile the dynamic operand contracts without launching any NPU operators."""
     if tokens < 1:
         raise ValueError("T must be positive")
-    if dt and (not _use_dt_pipeline(tokens) or cube_blocks != 32):
-        raise ValueError("the DT contract requires a tuned shape and 32 Cube groups")
+    if dt and not _use_dt_pipeline(tokens, cube_blocks):
+        raise ValueError("the DT contract requires a tuned shape for the selected Cube group count")
     contracts = _contracts(tokens, fused=dt)
     tensors = {name: torch.empty(shape, dtype=dtype) for name, (shape, dtype, *_rest) in contracts.items()}
     artifacts = _artifacts(
-        _bind(tensors, contracts), (_launch_specs(tokens, fused=dt),), tokens,
-        small_qb=_use_small_qb(tokens, cube_blocks), collect_errors=True,
+        _bind(tensors, contracts), (_launch_specs(tokens, fused=dt, cube_blocks=cube_blocks),), tokens,
+        small_qb=_use_small_qb(tokens, cube_blocks), cube_blocks=cube_blocks, collect_errors=True,
     )
     return [str(artifact.kernel_binary_path) for artifact in artifacts]
 
@@ -2722,13 +2834,14 @@ class PreparedAttnPrologue:
         self._stream = stream
         self._lock = Lock()
         arguments = _bind(tensors, contracts) | weight_bindings
-        kernel, operands = _launch_specs(tokens, fused=fused)
-        artifact, = _artifacts(arguments, ((kernel, operands),), tokens, stream.device.index, small_qb=small_qb)
+        kernel, operands = _launch_specs(tokens, fused=fused, cube_blocks=cube)
+        artifact, = _artifacts(arguments, ((kernel, operands),), tokens, stream.device.index,
+                               small_qb=small_qb, cube_blocks=cube)
         self.kernel_names = (kernel.__name__,)
         self._launches = ((artifact, tuple(arguments[name] for name in operands), cube),)
         self._queued_launches = tuple(
-            _bind_launch(artifact, arguments, block_num=blocks)
-            for artifact, arguments, blocks in self._launches
+            _bind_launch(artifact, bound, block_num=blocks)
+            for artifact, bound, blocks in self._launches
         )
         scale = tensors["sqr_mx"].view(torch.int8).reshape(-1, 20, 2)
         self.outputs = (
@@ -2783,9 +2896,9 @@ def _pack_small_qb(weight):
     ))
 
 
-def _pack_first_weights(wqa, wkv, fused):
+def _pack_first_weights(wqa, wkv, first_panel):
     weights = torch.cat((wqa.view(torch.uint8), wkv.view(torch.uint8)), dim=0)
-    return _pack_nz_panels(weights, 112) if fused else weights
+    return _pack_nz_panels(weights, first_panel) if first_panel else weights
 
 
 @dataclass
@@ -2805,10 +2918,10 @@ def _forget_weights(device_index, owner):
             del _PACKED_WEIGHTS[device_index]
 
 
-def _bind_packed_weights(entry, weights, contracts, *, small_qb, fused, qb_panel):
+def _bind_packed_weights(entry, weights, contracts, *, small_qb, first_panel, qb_panel):
     wqa, wqb, wkv, sa, skv = weights
-    if fused not in entry.first:
-        entry.first[fused] = _bind_tensor(_pack_first_weights(wqa, wkv, fused), contracts["wa"])
+    if first_panel not in entry.first:
+        entry.first[first_panel] = _bind_tensor(_pack_first_weights(wqa, wkv, first_panel), contracts["wa"])
     qb_layout = (small_qb, qb_panel)
     if qb_layout not in entry.qb:
         qb = _pack_small_qb(wqb) if small_qb else _pack_nz_panels(wqb, qb_panel)
@@ -2818,13 +2931,13 @@ def _bind_packed_weights(entry, weights, contracts, *, small_qb, fused, qb_panel
             (sa.view(torch.uint8).reshape(1280, 160), skv.view(torch.uint8).reshape(512, 160)), dim=0,
         )
         entry.scales = _bind_tensor(scales, contracts["sa"])
-    return {"wa": entry.first[fused], "wb": entry.qb[qb_layout], "sa": entry.scales}
+    return {"wa": entry.first[first_panel], "wb": entry.qb[qb_layout], "sa": entry.scales}
 
 
-def _cached_weights(weights, stream, contracts, *, small_qb, fused, qb_panel):
+def _cached_weights(weights, stream, contracts, *, small_qb, first_panel, qb_panel):
     if any(torch.is_inference(weight) for weight in weights):
         entry = _PackedWeights((), (), stream.stream_id)
-        return _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, fused=fused, qb_panel=qb_panel)
+        return _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, first_panel=first_panel, qb_panel=qb_panel)
 
     device_index = stream.device.index
     versions = tuple(weight._version for weight in weights)
@@ -2836,10 +2949,10 @@ def _cached_weights(weights, stream, contracts, *, small_qb, fused, qb_panel):
                 or any(owner() is not weight for owner, weight in zip(entry.owners, weights, strict=True))):
             forget = partial(_forget_weights, device_index)
             entry = _PackedWeights(tuple(ref(weight, forget) for weight in weights), versions, stream.stream_id)
-            bindings = _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, fused=fused, qb_panel=qb_panel)
+            bindings = _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, first_panel=first_panel, qb_panel=qb_panel)
             _PACKED_WEIGHTS[device_index] = entry
             return bindings
-        return _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, fused=fused, qb_panel=qb_panel)
+        return _bind_packed_weights(entry, weights, contracts, small_qb=small_qb, first_panel=first_panel, qb_panel=qb_panel)
 
 
 def prepare_attn_prologue(
@@ -2858,13 +2971,17 @@ def prepare_attn_prologue(
     cube, vector = _core_counts(device)
     small_qb = _use_small_qb(tokens, cube)
     fused = (
-        _use_dt_pipeline(tokens) and (cube, vector) == (32, 64)
+        _use_dt_pipeline(tokens, cube)
+        and ((cube, vector) == (32, 64) or (cube == 28 and vector >= 56))
         and torch.npu.get_device_properties(device).name.startswith("Ascend950DT")
     )
     contracts = _contracts(tokens, fused=fused)
     qb_panel = 128 if fused and tokens != 128 else 256
+    first_panel = 0
+    if fused:
+        first_panel = 128 if cube == 28 and tokens != 128 else 112
     weights = _cached_weights((wqa, wqb, wkv, sa, skv), stream, contracts,
-                              small_qb=small_qb, fused=fused, qb_panel=qb_panel)
+                              small_qb=small_qb, first_panel=first_panel, qb_panel=qb_panel)
     work_tokens = _dt_workspace_rows(tokens) if fused else tokens
     aligned = (work_tokens + 15) // 16 * 16
     q_rows = (tokens + 15) // 16 * 16
