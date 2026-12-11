@@ -21,6 +21,10 @@ distributions.
 | `csrc/kernels/gemm/gmm_local_exp/` | ops-transformer, `experimental/gmm/gmm_local_exp/` and `experimental/gmm/common/tiling_utils.h` | `11d635fadd0cb2eed327b8a40457c2c33cf8e4cd` (PR #12993) |
 | `csrc/kernels/gemm/gmm_local_exp_with_zero/` | ops-transformer, `experimental/gmm/gmm_local_exp_with_zero/` and `experimental/gmm/common/tiling_utils.h` | `11d635fadd0cb2eed327b8a40457c2c33cf8e4cd` (PR #12993) |
 | `csrc/kernels/attention/block_indexer_rearrange/` | cann/ops-transformer, `experimental/attention/block_indexer_rearrange/` | master commit `0a67a402de04fd451a6537883bdb214e4fb49bfb` |
+| `csrc/kernels/mhc/mega_mhc_deep_gemm/op_kernel/deep_gemm/` | DeepGEMM-Ascend, `deep_gemm/include/deep_gemm/` (mHC kernel headers) | `fd5d22d` |
+
+The mHC kernel headers of DeepGEMM-Ascend are distributed under the MIT License instead;
+their license text is kept next to them and in `LICENSES/MIT-DeepGEMM-Ascend.txt`.
 
 These sources include local adaptations for FlashInfer's operator definitions,
 tiling, workspace, native entry points and supported input envelopes. Original
