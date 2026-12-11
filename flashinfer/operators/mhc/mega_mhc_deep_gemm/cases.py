@@ -1,0 +1,113 @@
+"""Independent CPU reference, deterministic samples and tolerances for mhc.mega_mhc_deep_gemm.
+
+The reference follows the formula of the layer with the constants that are passed to the operator
+(CPU float64, exact device input values). The points at which the device rounds to BF16 (the new
+residual, and the summed previous mix that the final norm consumes) are rounded here with
+round-to-nearest-even as well, so that the reference differs from the device only by the order of
+the FP32 operations.
+"""
+
+MF = 24
+STREAMS = 4
+# Constants of the samples; they are passed to the operator as its attributes
+CASE_CONSTANTS = dict(
+    hc_norm_eps=2e-5,
+    hc_pre_eps=3e-4,
+    hc_post_scale=1.25,
+    sinkhorn_eps=2e-6,
+    sinkhorn_iters=20,
+    rmsnorm_eps=7e-6,
+)
+
+
+def _bf16_rne(torch, value):
+    """Round an FP64 tensor to BF16 with round-to-nearest-even; return FP64."""
+    mantissa, exponent = torch.frexp(value)
+    return torch.ldexp(torch.round(mantissa * 256.0) / 256.0, exponent)
+
+
+def golden(torch, x, residual, previous_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+           rmsnorm_weight, **constants):
+    values = dict(CASE_CONSTANTS)
+    values.update(constants)
+    scales = torch.cat((mix_scales[0].expand(STREAMS), mix_scales[1].expand(STREAMS),
+                        mix_scales[2].expand(STREAMS * STREAMS)))
+    pieces = []
+    # The new residual of all tokens takes 4*H FP64 values per token; compute it in slices
+    for start in range(0, x.shape[0], 512):
+        stop = min(start + 512, x.shape[0])
+        r = (torch.einsum("tij,tih->tjh", comb_res_mix[start:stop].double(),
+                          residual[start:stop].double())
+             + x[start:stop].double().unsqueeze(1) * post_mix[start:stop].double())
+        r = _bf16_rne(torch, r)
+        u = (r * previous_mix[start:stop].double().unsqueeze(-1)).sum(1)
+        u = _bf16_rne(torch, u)
+        flat = r.flatten(1)
+        logits = (flat @ fn.double().T) * torch.rsqrt(
+            flat.square().mean(1) + values["hc_norm_eps"]).unsqueeze(1)
+        logits = logits * scales + mix_bases.double()
+        new_pre = logits[:, :STREAMS].sigmoid() + values["hc_pre_eps"]
+        new_post = (logits[:, STREAMS:2 * STREAMS].sigmoid() * values["hc_post_scale"]).unsqueeze(-1)
+        new_comb = logits[:, 2 * STREAMS:].reshape(-1, STREAMS, STREAMS).softmax(-1) + values["sinkhorn_eps"]
+        new_comb = new_comb / (new_comb.sum(-2, keepdim=True) + values["sinkhorn_eps"])
+        for _ in range(values["sinkhorn_iters"] - 1):
+            new_comb = new_comb / (new_comb.sum(-1, keepdim=True) + values["sinkhorn_eps"])
+            new_comb = new_comb / (new_comb.sum(-2, keepdim=True) + values["sinkhorn_eps"])
+        y = (u.double() * torch.rsqrt(
+            u.double().square().mean(1) + values["rmsnorm_eps"]).unsqueeze(1)
+            * rmsnorm_weight.double()).bfloat16()
+        pieces.append((r.bfloat16(), new_post, new_comb, y, new_pre))
+    return tuple(torch.cat(column) for column in zip(*pieces))
+
+
+def sample(torch, torch_npu, *, t=96, h=5120, **constants):
+    """Deterministic inputs of shape [t, h] and the reference outputs for the constants."""
+    rng = torch.Generator().manual_seed(20261208 + t + h)
+    x, residual, rmsnorm_weight = (
+        torch.randn(shape, generator=rng).to(torch.bfloat16)
+        for shape in ((t, h), (t, STREAMS, h), (h,))
+    )
+    previous_mix, post_mix, comb_res_mix = (
+        torch.rand(shape, generator=rng)
+        for shape in ((t, STREAMS), (t, STREAMS, 1), (t, STREAMS, STREAMS))
+    )
+    fn = torch.rand((MF, STREAMS * h), generator=rng) * 0.1 - 0.05
+    mix_scales = torch.rand((3,), generator=rng) * 0.2 - 0.1
+    mix_bases = torch.rand((MF,), generator=rng) * 0.2 - 0.1
+    inputs = (x, residual, previous_mix, post_mix, comb_res_mix, fn, mix_scales,
+              mix_bases, rmsnorm_weight)
+    expected = golden(torch, *inputs, **constants)
+    npu_inputs = tuple(tensor.npu() for tensor in inputs)
+    return npu_inputs, dict(constants), expected
+
+
+# Token counts at which the host plan of the kernel changes its configuration: two lanes per
+# split below 97 tokens, Norm/Quant blocks of several widths, M blocks of 16 and 32 rows, Mix on
+# separate AIVs or on the tail AIVs, and the whole range of buffered coefficient blocks.
+# h is one of the hidden sizes the kernel variants are compiled for: the multiples of 512 from
+# 2048 to 7168. The cases at 5120 cover the token counts; one case per other hidden size covers
+# the block widths that the plan chooses there.
+CASE_PARAMETERS = (
+    dict(t=1, h=5120),
+    dict(t=33, h=5120),
+    dict(t=96, h=5120),
+    dict(t=97, h=5120),
+    dict(t=128, h=5120),
+    dict(t=191, h=5120),
+    dict(t=256, h=5120),
+    dict(t=1024, h=5120),
+    dict(t=3072, h=5120),
+    dict(t=3073, h=5120),
+    dict(t=1, h=7168),
+    dict(t=97, h=2560),
+    dict(t=128, h=4608),
+    dict(t=512, h=3584),
+    dict(t=1024, h=6656),
+    dict(t=2048, h=3072),
+    dict(t=2048, h=2048),
+)
+
+# One (atol, rtol) pair per output: BF16 new_residual and y, FP32 new_post_mix,
+# new_comb_res_mix and new_previous_mix. The reference differs from the device by the order of
+# the FP32 operations and by the BF16 rounding of intermediate sums.
+TOLERANCES = ((0.02, 0.01),) * 5
