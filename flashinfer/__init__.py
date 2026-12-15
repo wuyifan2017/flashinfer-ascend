@@ -7,6 +7,7 @@ M1 起接入（实施路线见 docs/framework_design.md §16）。
 
 from .version import __version__
 from .activation import silu_and_mul, gelu_and_mul, gelu_tanh_and_mul
+from .mhc import mega_mhc_deep_gemm
 from .attention import BatchAttention
 from .attention.catlass_prefill import single_prefill_with_kv_cache_catlass
 from .attention.catlass_mqsfm import mixed_quant_sparse_flash_mla_catlass
@@ -78,6 +79,7 @@ __all__ = [
     "__version__",
     "BatchAttention",
     "silu_and_mul", "gelu_and_mul", "gelu_tanh_and_mul",
+    "mega_mhc_deep_gemm",
     # 对外 API（对标 flashinfer）
     "single_prefill_with_kv_cache",
     "single_prefill_with_kv_cache_catlass",

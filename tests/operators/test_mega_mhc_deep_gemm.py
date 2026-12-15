@@ -2,6 +2,7 @@
 its variant table."""
 
 import re
+import warnings
 from pathlib import Path
 
 import pytest
@@ -159,3 +160,69 @@ def test_wrong_dtype_and_shape_are_rejected(npu_runtime):
     with pytest.raises(ValueError, match="residual requires shape"):
         flashinfer.mega_mhc_deep_gemm(*args)
     torch.npu.synchronize()
+
+OUTPUT_NAMES = ("new_residual", "new_post_mix", "new_comb_res_mix", "y", "new_previous_mix")
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("tokens, hidden", ((33, 5120), (96, 7168), (700, 2560), (1536, 6656), (2048, 5120)))
+def test_kernel_compiled_at_run_time_matches_the_operator_package(
+    npu_runtime, aot_runtime, monkeypatch, tokens, hidden
+):
+    """The default path compiles the kernel for the shape; its outputs are those of the package.
+
+    The shapes cover the two-lane grouping of small batches and the eight-lane grouping of the hidden
+    sizes that are not multiples of 1024. The test is skipped on a machine without the tool chain.
+    """
+    from flashinfer.ascendc.mhc.mega_mhc_deep_gemm import shape_jit
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=tokens, h=hidden)
+    try:
+        shape_jit._extension()
+    except shape_jit.ShapeJitUnavailable as error:
+        pytest.skip(str(error))
+    # The Torch entries of the framework are registered on demand
+    from flashinfer.aclnn._ops import ensure_registered
+
+    ensure_registered()
+    # The fixture has switched the run-time compiler off: this is the operator package
+    package = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE")
+    compiled = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    torch.npu.synchronize()
+    via_torch = torch.ops.flashinfer.mega_mhc_deep_gemm(*args, **options)
+    for name, one, other in zip(OUTPUT_NAMES, package, via_torch, strict=True):
+        assert torch.equal(one, other), name + " through the Torch entry"
+    for name, one, other in zip(OUTPUT_NAMES, package, compiled, strict=True):
+        assert torch.equal(one, other), name
+    # The out variant of the Torch entry writes into the tensors the caller gives it
+    outputs = tuple(torch.empty_like(tensor) for tensor in package)
+    torch.ops.flashinfer.mega_mhc_deep_gemm_out(*args, **options, **dict(zip(OUTPUT_NAMES, outputs, strict=True)))
+    torch.npu.synchronize()
+    for name, one, other in zip(OUTPUT_NAMES, package, outputs, strict=True):
+        assert torch.equal(one, other), name
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_operator_package_is_used_when_the_tool_chain_is_missing(npu_runtime, aot_runtime, tmp_path, monkeypatch):
+    """Without the tool chain of the run-time compiler the entry uses the package and says so once."""
+    from flashinfer.ascendc.mhc.mega_mhc_deep_gemm import shape_jit
+    from flashinfer.operators.mhc.mega_mhc_deep_gemm import operator
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=33, h=5120)
+    # A CANN directory without the compiler: the tool chain is looked for again and found missing
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    monkeypatch.setattr(shape_jit, "_loaded_extension", None)
+    monkeypatch.setattr(operator, "_warned_package", False)
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE")
+    with pytest.warns(RuntimeWarning, match="mega_mhc_deep_gemm uses the operator package"):
+        first = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        second = flashinfer.mega_mhc_deep_gemm(*args, **options)  # reported once
+    torch.npu.synchronize()
+    assert all(torch.equal(a, b) for a, b in zip(first, second))
