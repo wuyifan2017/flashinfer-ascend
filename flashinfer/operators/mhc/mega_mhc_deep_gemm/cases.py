@@ -5,6 +5,10 @@ The reference follows the formula of the layer with the constants that are passe
 residual, and the summed previous mix that the final norm consumes) are rounded here with
 round-to-nearest-even as well, so that the reference differs from the device only by the order of
 the FP32 operations.
+
+The last two outputs are the reference of the FP8 output and of its scale factors, quantized from
+the reference y as the device quantizes its y; the tests check the device outputs against the
+device's own y with ``quantize_fp8``.
 """
 
 MF = 24
@@ -24,6 +28,37 @@ def _bf16_rne(torch, value):
     """Round an FP64 tensor to BF16 with round-to-nearest-even; return FP64."""
     mantissa, exponent = torch.frexp(value)
     return torch.ldexp(torch.round(mantissa * 256.0) / 256.0, exponent)
+
+
+def ceil_to_ue8m0(torch, value):
+    """The smallest power of two that is not smaller than ``value``."""
+    return torch.exp2(torch.ceil(torch.log2(value)))
+
+
+def quantize_fp8(torch, y, layout="row"):
+    """The FP8 quantization of the device, as in DeepGEMM-Ascend: every 32 elements of a row share
+    the scale 2^ceil(log2(amax / 448)) with amax at least 1e-4; two adjacent scale exponents form
+    one int16. ``layout`` is "row" for [T, H / 64] or "col" for the strided view the operator
+    returns for the column-major storage."""
+    tokens, hidden = y.shape
+    groups = y.float().reshape(tokens, hidden // 32, 32)
+    scale = ceil_to_ue8m0(torch, groups.abs().amax(-1).clamp_min(1e-4) / 448.0)
+    y_fp8 = (groups.double() * scale.double().reciprocal().unsqueeze(-1)).float().to(torch.float8_e4m3fn)
+    packed = (scale.contiguous().view(torch.int32) // 2**23).to(torch.uint8).view(torch.int16)
+    if layout == "col":
+        packed = column_major_storage(torch, packed)
+    return y_fp8.reshape(tokens, hidden), packed
+
+
+def column_major_storage(torch, words):
+    """The column-major storage of y_gemm_sf in DeepGEMM-Ascend as the view the operator returns:
+    word [t, c] lies at offset t + c * 4 * ceil(T / 4)."""
+    tokens, columns = words.shape
+    stride = (tokens + 3) // 4 * 4
+    stored = torch.zeros(stride * columns, dtype=torch.int16)
+    offsets = torch.arange(tokens).unsqueeze(1) + torch.arange(columns).unsqueeze(0) * stride
+    stored[offsets.flatten()] = words.flatten()
+    return stored.as_strided((tokens, columns), (1, stride))
 
 
 def golden(torch, x, residual, previous_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
@@ -55,9 +90,14 @@ def golden(torch, x, residual, previous_mix, post_mix, comb_res_mix, fn, mix_sca
             new_comb = new_comb / (new_comb.sum(-2, keepdim=True) + values["sinkhorn_eps"])
         y = (u.double() * torch.rsqrt(
             u.double().square().mean(1) + values["rmsnorm_eps"]).unsqueeze(1)
-            * rmsnorm_weight.double()).bfloat16()
-        pieces.append((r.bfloat16(), new_post, new_comb, y, new_pre))
-    return tuple(torch.cat(column) for column in zip(*pieces))
+            * rmsnorm_weight.double() * values.get("rmsnorm_scale", 1.0)).bfloat16()
+        # The reference of y_fp8 and y_sf: the reference y quantized as the device quantizes its own y
+        y_fp8, y_sf = quantize_fp8(torch, y)
+        pieces.append((r.bfloat16(), new_post, new_comb, y, new_pre, y_fp8, y_sf))
+    outputs = tuple(torch.cat(column) for column in zip(*pieces))
+    if values.get("y_sf_layout", "row") == "col":
+        outputs = outputs[:6] + (column_major_storage(torch, outputs[6]),)
+    return outputs
 
 
 def sample(torch, torch_npu, *, t=96, h=5120, **constants):
@@ -105,9 +145,11 @@ CASE_PARAMETERS = (
     dict(t=1024, h=6656),
     dict(t=2048, h=3072),
     dict(t=2048, h=2048),
+    dict(t=128, h=4096, rmsnorm_scale=1.25),
 )
 
-# One (atol, rtol) pair per output: BF16 new_residual and y, FP32 new_post_mix,
-# new_comb_res_mix and new_previous_mix. The reference differs from the device by the order of
-# the FP32 operations and by the BF16 rounding of intermediate sums.
+# One (atol, rtol) pair for each of the first five outputs: BF16 new_residual and y, FP32
+# new_post_mix, new_comb_res_mix and new_previous_mix. The reference differs from the device by the
+# order of the FP32 operations and by the BF16 rounding of intermediate sums. y_fp8 and y_sf are
+# compared exactly against the quantization of the device's own y by the tests of the operator.
 TOLERANCES = ((0.02, 0.01),) * 5

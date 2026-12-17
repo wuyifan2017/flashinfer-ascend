@@ -26,8 +26,10 @@ struct MegaMhcDeepGemmTilingData {
     float hcPostScale;       // factor of the post gate
     float sinkhornEps;       // epsilon of the Sinkhorn normalizations
     uint32_t sinkhornIters;  // Sinkhorn iterations of the combination gate
+    float rmsnormScale;      // factor of the RMSNorm weight in y
+    uint32_t sfRowMajor;     // the scale factors of y are row-major (1) or column-major (0)
 };
 
-} // namespace optiling
+}  // namespace optiling
 
-#endif // _MEGA_MHC_DEEP_GEMM_TILING_DATA_H_
+#endif  // _MEGA_MHC_DEEP_GEMM_TILING_DATA_H_

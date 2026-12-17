@@ -197,13 +197,14 @@ def _extension():
     return _loaded_extension
 
 
-ATTRIBUTES = ("sinkhorn_iters", "rmsnorm_eps", "hc_norm_eps", "hc_pre_eps", "hc_post_scale", "sinkhorn_eps")
+ATTRIBUTES = ("sinkhorn_iters", "rmsnorm_eps", "hc_norm_eps", "hc_pre_eps", "hc_post_scale",
+              "sinkhorn_eps", "rmsnorm_scale", "y_sf_layout", "y_bf16", "y_fp8")
 
 
 def launch(inputs, attributes, outputs=None):
     """Launch the kernel of this shape on the current stream; the outputs are allocated unless given.
 
-    ``inputs`` are the nine input tensors of the operator and ``attributes`` its six attributes by the
+    ``inputs`` are the nine input tensors of the operator and ``attributes`` its ten attributes by the
     names of the public interface. ``ShapeJitUnavailable`` is raised when the tool chain is missing.
     """
     import torch

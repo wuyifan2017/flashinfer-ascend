@@ -161,7 +161,17 @@ def test_wrong_dtype_and_shape_are_rejected(npu_runtime):
         flashinfer.mega_mhc_deep_gemm(*args)
     torch.npu.synchronize()
 
-OUTPUT_NAMES = ("new_residual", "new_post_mix", "new_comb_res_mix", "y", "new_previous_mix")
+OUTPUT_NAMES = ("new_residual", "new_post_mix", "new_comb_res_mix", "y", "new_previous_mix", "y_fp8",
+                "y_sf")
+
+
+def same_bytes(one, other):
+    """Bitwise equality; torch_npu cannot compare FP8 tensors, so they are viewed as bytes."""
+    import torch
+
+    if one.dtype == torch.float8_e4m3fn:
+        one, other = one.view(torch.uint8), other.view(torch.uint8)
+    return torch.equal(one, other)
 
 
 @pytest.mark.real_compile
@@ -194,15 +204,17 @@ def test_kernel_compiled_at_run_time_matches_the_operator_package(
     torch.npu.synchronize()
     via_torch = torch.ops.flashinfer.mega_mhc_deep_gemm(*args, **options)
     for name, one, other in zip(OUTPUT_NAMES, package, via_torch, strict=True):
-        assert torch.equal(one, other), name + " through the Torch entry"
+        assert same_bytes(one, other), name + " through the Torch entry"
     for name, one, other in zip(OUTPUT_NAMES, package, compiled, strict=True):
-        assert torch.equal(one, other), name
+        assert same_bytes(one, other), name
     # The out variant of the Torch entry writes into the tensors the caller gives it
     outputs = tuple(torch.empty_like(tensor) for tensor in package)
-    torch.ops.flashinfer.mega_mhc_deep_gemm_out(*args, **options, **dict(zip(OUTPUT_NAMES, outputs, strict=True)))
+    out_args = dict(zip(OUTPUT_NAMES, outputs, strict=True))
+    out_args["y_fp8_out"] = out_args.pop("y_fp8")
+    torch.ops.flashinfer.mega_mhc_deep_gemm_out(*args, **options, **out_args, y_fp8=True)
     torch.npu.synchronize()
     for name, one, other in zip(OUTPUT_NAMES, package, outputs, strict=True):
-        assert torch.equal(one, other), name
+        assert same_bytes(one, other), name
 
 
 @pytest.mark.requires_soc("Ascend950")
@@ -225,4 +237,170 @@ def test_operator_package_is_used_when_the_tool_chain_is_missing(npu_runtime, ao
         warnings.simplefilter("error")
         second = flashinfer.mega_mhc_deep_gemm(*args, **options)  # reported once
     torch.npu.synchronize()
-    assert all(torch.equal(a, b) for a, b in zip(first, second))
+    assert all(same_bytes(a, b) for a, b in zip(first, second))
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_rmsnorm_scale_is_an_attribute(npu_runtime):
+    """The scale reaches the kernel: with another value y changes accordingly and nothing else does."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=33, h=5120)
+    _, _, expected_twice = cases.sample(torch, torch_npu, t=33, h=5120, rmsnorm_scale=2.0)
+    once = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    scaled = flashinfer.mega_mhc_deep_gemm(*args, **dict(options, rmsnorm_scale=2.0))
+    torch.npu.synchronize()
+    atol, rtol = cases.TOLERANCES[3]
+    torch.testing.assert_close(scaled[3].float().cpu().double(), expected_twice[3].double(), atol=atol, rtol=rtol)
+    for index in (0, 1, 2, 4):
+        assert same_bytes(once[index], scaled[index]), OUTPUT_NAMES[index]
+    ratio = scaled[3].float() / once[3].float()
+    assert float(ratio.min()) > 1.9 and float(ratio.max()) < 2.1
+
+
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("tokens, hidden, y_sf_layout",
+                         ((33, 5120, "row"), (33, 5120, "col"), (96, 7168, "row"), (2, 4096, "col")))
+def test_fp8_output_and_scale_factors(npu_runtime, tokens, hidden, y_sf_layout):
+    """y_fp8 is the FP8 quantization of y per 32 elements and y_sf holds its scale exponents: both are
+    exactly the quantization of the device's own y, and they follow the reference."""
+    import flashinfer
+    from flashinfer.ascendc.mhc.mega_mhc_deep_gemm import shape_jit
+
+    torch, torch_npu = npu_runtime
+    if y_sf_layout == "col":
+        # The operator package does not have the column-major layout; it is compiled at run time
+        try:
+            shape_jit._extension()
+        except shape_jit.ShapeJitUnavailable as error:
+            pytest.skip(str(error))
+    args, options, expected = cases.sample(torch, torch_npu, t=tokens, h=hidden, y_sf_layout=y_sf_layout)
+    outputs = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    torch.npu.synchronize()
+    assert outputs[5].dtype == torch.float8_e4m3fn and outputs[6].dtype == torch.int16
+    assert tuple(outputs[5].shape) == (tokens, hidden)
+    assert tuple(outputs[6].shape) == (tokens, hidden // 64)
+    if y_sf_layout == "col":
+        assert outputs[6].stride() == (1, (tokens + 3) // 4 * 4)
+    else:
+        assert outputs[6].is_contiguous()
+    y_fp8, y_sf = cases.quantize_fp8(torch, outputs[3].cpu(), y_sf_layout)
+    assert torch.equal(outputs[5].cpu().view(torch.uint8), y_fp8.view(torch.uint8)), "y_fp8"
+    assert torch.equal(outputs[6].cpu(), y_sf), "y_sf"
+    # Against the reference, which quantizes its own y: the exponents agree within one step
+    difference = (outputs[6].cpu().int() - expected[6].int()).abs()
+    assert float(difference.max()) <= 1
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_fp8_only_skips_the_final_store_of_y(npu_runtime):
+    """With y_bf16=False the kernel skips its final store of y; the other six outputs are those of the
+    call that stores y. The main loop still writes the mixed new residual into y, the buffer from which
+    the final normalization reads, so y does not hold the output afterwards."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=33, h=5120)
+    stored = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    torch.npu.synchronize()
+    outputs = [torch.empty_like(tensor) for tensor in stored]
+    from flashinfer.aclnn._ops import ensure_registered
+
+    ensure_registered()
+    torch.ops.flashinfer.mega_mhc_deep_gemm_out(*args, *outputs, **dict(options, y_bf16=False))
+    torch.npu.synchronize()
+    assert same_bytes(outputs[5], stored[5]) and same_bytes(outputs[6], stored[6])
+    for index in (0, 1, 2, 4):
+        assert same_bytes(outputs[index], stored[index]), OUTPUT_NAMES[index]
+    assert not same_bytes(outputs[3], stored[3]), "y holds the normalized output"
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_fp8_only_needs_the_kernel_compiled_at_run_time(npu_runtime, aot_runtime):
+    """The operator package always stores y: asking it for y_bf16=False is refused."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=4, h=5120)
+    # The fixture has switched the run-time compiler off: only the package would remain
+    with pytest.raises(ValueError, match="always stores y as BF16"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_bf16=False))
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_wrong_scale_factor_layout_is_rejected(npu_runtime):
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=4, h=5120)
+    with pytest.raises(ValueError, match="y_sf_layout must be one of"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_sf_layout="diagonal"))
+    with pytest.raises(ValueError, match="rmsnorm_scale must be a finite number"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, rmsnorm_scale=float("nan")))
+    with pytest.raises(ValueError, match="y_bf16 must be True or False"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_bf16=1))
+
+
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("dynamic", (False, True))
+def test_public_entry_under_torch_compile(npu_runtime, monkeypatch, dynamic):
+    """A Torch compiler cannot trace the kernel compiled at run time. While it traces, the entry gives it
+    the Torch registration of the operator instead; the compiled graph returns what the eager call returns."""
+
+    torch, torch_npu = npu_runtime
+    monkeypatch.delenv("FLASHINFER_NPU_JIT_DISABLE", raising=False)
+    args, options, _ = cases.sample(torch, torch_npu, t=192, h=5120)
+    eager = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    torch.npu.synchronize()
+    outputs = torch.compile(lambda *inputs: flashinfer.mega_mhc_deep_gemm(*inputs), backend="eager",
+                            fullgraph=True, dynamic=dynamic)(*args)
+    torch.npu.synchronize()
+    for name, one, other in zip(OUTPUT_NAMES, outputs, eager):
+        assert same_bytes(one, other), name
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_fp8_output_can_be_turned_off(npu_runtime):
+    """With y_fp8=False the kernel skips the quantization: the first five outputs are those of the call
+    that stores the FP8 output, and the returned y_fp8 and y_sf are not written."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=33, h=5120)
+    stored = flashinfer.mega_mhc_deep_gemm(*args, **options)
+    torch.npu.synchronize()
+    outputs = [torch.empty_like(tensor) for tensor in stored]
+    # Patterns that no FP8 value of the outputs and no scale exponent produce
+    outputs[5] = torch.full((33, 5120), 255, dtype=torch.uint8, device="npu:0").view(torch.float8_e4m3fn)
+    outputs[6] = torch.full((33, 80), -12345, dtype=torch.int16, device="npu:0")
+    flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_fp8=False), out=tuple(outputs))
+    torch.npu.synchronize()
+    for index in range(5):
+        assert same_bytes(outputs[index], stored[index]), OUTPUT_NAMES[index]
+    assert bool((outputs[5].view(torch.uint8) == 255).all()) and bool((outputs[6] == -12345).all())
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_switches_for_the_outputs_of_y_are_checked(npu_runtime):
+    """y_fp8 has to be a bool, and y_bf16 and y_fp8 cannot both be False."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=4, h=5120)
+    with pytest.raises(ValueError, match="y_fp8 must be True or False"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_fp8=1))
+    with pytest.raises(ValueError, match="y_bf16 and y_fp8 cannot both be False"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_bf16=False, y_fp8=False))
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_turning_off_the_fp8_output_needs_the_kernel_compiled_at_run_time(npu_runtime, aot_runtime):
+    """The operator package always stores the FP8 output: asking it for y_fp8=False is refused."""
+    import flashinfer
+
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, t=4, h=5120)
+    # The fixture has switched the run-time compiler off: only the package would remain
+    with pytest.raises(ValueError, match="always stores y as BF16 and as FP8"):
+        flashinfer.mega_mhc_deep_gemm(*args, **dict(options, y_fp8=False))

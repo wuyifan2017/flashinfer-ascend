@@ -194,10 +194,15 @@ DG_MEGA_MHC_KERNEL_ATTR void mega_mhc_kernel(DG_MEGA_MHC_KERNEL_PARAMS) {
         asc_enable_hf32();
         asc_enable_hf32_trans(0);
 
-        // Whole M blocks overwrite every row of these buffers; partial M blocks clear their stage
-        // before the load (see load_residual_gm2l1)
+        // Partial M blocks need initialized residual padding; its stage is also cleared before the load
+        // (see load_residual_gm2l1). The copy of X into L1 writes only SUB_BLOCK_M rows of each block of
+        // kPostMadXK rows, so with 16-row M blocks half of the buffer of X is never written: the Post MAD
+        // multiplies those rows by zero, which hides finite leftovers of earlier kernels but turns NaN or
+        // Inf into NaN in every output. The buffer of X is cleared in that case as well.
         if constexpr (not kFullMBlocks) {
             fill_l1(l1_residual.ptr<int16_t>(), int16_t(0), 1, l1_residual.size_per_stage() * kNumL1ResidualStages / kDataBlockBytes, 0);
+        }
+        if constexpr (not kFullMBlocks or SUB_BLOCK_M < kPostMadXK) {
             fill_l1(l1_x.ptr<int16_t>(), int16_t(0), 1, l1_x.size_per_stage() * kNumL1XStages / kDataBlockBytes, 0);
         }
 

@@ -1,7 +1,6 @@
 """Fused four-way residual mix, mix-coefficient update and RMSNorm projection.
 
-The computation is the mHC layer of DeepSeek-V4; the tensors are those of the ``mhc.mega_mhc``
-interface (nine inputs, five outputs):
+The computation is the mHC layer of DeepSeek-V4, with nine inputs and seven outputs:
 
   new_residual[t,i,d] = BF16(post_mix[t,i] * x[t,d] + sum_j comb_res_mix[t,j,i] * residual[t,j,d])
   logits = RMSNorm(new_residual[t,:].flatten()) @ fn.T * mix_scales + mix_bases
@@ -9,10 +8,29 @@ interface (nine inputs, five outputs):
   new_post_mix[t,i]     = hc_post_scale * sigmoid(logits[4 + i])
   new_comb_res_mix      = Sinkhorn(softmax(logits[8:].reshape(4, 4)) + sinkhorn_eps),
                             sinkhorn_iters iterations
-  y[t,d]                = RMSNorm(sum_i new_previous_mix[t,i] * new_residual[t,i,d]) * rmsnorm_weight
+  y[t,d]                = BF16(RMSNorm(sum_i previous_mix[t,i] * new_residual[t,i,d]) * rmsnorm_weight
+                              * rmsnorm_scale)
+  y_fp8[t,d], y_sf      = y[t,d] quantized to FP8 E4M3 per 32 elements of d; the scale of a block is a
+                          power of two (2^ceil(log2(amax / 448))), kept as its exponent
 
-The constants of the layer are attributes. Their defaults are the values of the test of
-DeepGEMM-Ascend for this kernel; the callers pass the values of the model.
+Every 32 elements of a row share one scale. Two adjacent scale bytes form one int16 of y_sf, in the order
+of the row. y_sf has ``[T, H / 64]`` elements when ``y_sf_layout`` is ``"row"``: element ``[t, c]`` holds
+the scales of elements ``32c`` to ``32c + 63`` of token ``t``. For ``"col"`` the tensor has ``4 * ceil(T / 4)``
+rows in storage; the entry returns it as a view of shape ``[T, H / 64]`` with strides ``(1, 4 * ceil(T / 4))``,
+in which element ``[t, c]`` lies at offset ``t + c * 4 * ceil(T / 4)``. This is the layout of ``y_gemm_sf`` in
+DeepGEMM-Ascend; the rows of the storage from ``T`` on are padding and are not written. ``"row"`` is the
+layout of ``y_routed_sf`` there.
+
+The constants of the layer are attributes. ``rmsnorm_scale`` defaults to 1, the value the kernel was
+called with before the attribute existed; the other defaults are the values of the test of DeepGEMM-Ascend
+for this kernel. The callers pass the values of the model.
+
+The operator package stores the scale factors row-major only, because a second layout would double the
+kernels it has to compile within the time limit of its build. It also always stores ``y`` as BF16 and as
+FP8. The column-major layout, skipping the final store of ``y`` (``y_bf16=False``, for the callers that use
+the FP8 output only) and skipping the FP8 output with its scale factors (``y_fp8=False``, for the callers
+that use ``y`` only) are compiled for the shape at run time; asking for any of them together with the
+package raises a ``ValueError``. With ``y_fp8=False`` the returned ``y_fp8`` and ``y_sf`` are not written.
 
 The kernel is compiled at run time for the shape of a call by default. The operator package,
 compiled ahead of time for a fixed set of hidden sizes, is used when FLASHINFER_NPU_JIT_DISABLE=1
@@ -38,9 +56,12 @@ OP = "mhc.mega_mhc_deep_gemm"
 PUBLIC_INPUT_NAMES = ("x", "residual", "previous_mix", "post_mix", "comb_res_mix", "fn",
                       "mix_scales", "mix_bases", "rmsnorm_weight")
 PUBLIC_ATTRIBUTE_NAMES = ("sinkhorn_iters", "rmsnorm_eps", "hc_norm_eps", "hc_pre_eps",
-                          "hc_post_scale", "sinkhorn_eps")
+                          "hc_post_scale", "sinkhorn_eps", "rmsnorm_scale", "y_sf_layout",
+                          "y_bf16", "y_fp8")
+# The layouts of the scale factors of the FP8 output, named as in the test of DeepGEMM-Ascend
+SF_LAYOUTS = ("row", "col")
 NATIVE_ATTRIBUTE_NAMES = ("sinkhornIters", "rmsnormEps", "hcNormEps", "hcPreEps", "hcPostScale",
-                          "sinkhornEps")
+                          "sinkhornEps", "rmsnormScale", "ySfLayout", "yBf16", "yFp8")
 ATTRIBUTE_DEFAULTS = {
     "sinkhorn_iters": 20,
     "rmsnorm_eps": 7e-6,
@@ -48,7 +69,22 @@ ATTRIBUTE_DEFAULTS = {
     "hc_pre_eps": 3e-4,
     "hc_post_scale": 1.25,
     "sinkhorn_eps": 2e-6,
+    "rmsnorm_scale": 1.0,
+    "y_sf_layout": "row",
+    "y_bf16": True,
+    "y_fp8": True,
 }
+
+
+def sf_storage_shape(tokens, hidden, layout):
+    """The stored shape of y_sf: one row per token, or the padded rows of the column-major storage."""
+    return (tokens, hidden // 64) if layout == "row" else ((tokens + 3) // 4 * 4, hidden // 64)
+
+
+def sf_view(tokens, hidden, stored):
+    """The logical y_sf of the column-major storage: ``[T, H / 64]`` with the strides
+    ``(1, 4 * ceil(T / 4))`` of ``y_gemm_sf`` in DeepGEMM-Ascend."""
+    return stored.as_strided((tokens, hidden // 64), (1, (tokens + 3) // 4 * 4))
 
 
 def infer(arguments, layouts):
@@ -95,12 +131,24 @@ def infer(arguments, layouts):
             raise ValueError("%s requires %s dtype" % (name, dtype))
     if layouts is not None and any(value != "ND" for value in layouts.values()):
         raise ValueError("mega_mhc_deep_gemm requires contiguous ND tensors")
+    if arguments["y_sf_layout"] not in SF_LAYOUTS:
+        raise ValueError("y_sf_layout must be one of %s, got %r" % (
+            ", ".join(map(repr, SF_LAYOUTS)), arguments["y_sf_layout"]))
+    if arguments["y_bf16"] is not True and arguments["y_bf16"] is not False:
+        raise ValueError("y_bf16 must be True or False")
+    if arguments["y_fp8"] is not True and arguments["y_fp8"] is not False:
+        raise ValueError("y_fp8 must be True or False")
+    if arguments["y_bf16"] is False and arguments["y_fp8"] is False:
+        raise ValueError("y_bf16 and y_fp8 cannot both be False: the kernel has to store y in one of the two")
     outputs = (
         OutputSpec((t, STREAMS, h), "bfloat16", x.device),
         OutputSpec((t, STREAMS, 1), "float32", x.device),
         OutputSpec((t, STREAMS, STREAMS), "float32", x.device),
         OutputSpec((t, h), "bfloat16", x.device),
         OutputSpec((t, STREAMS), "float32", x.device),
+        OutputSpec((t, h), "float8_e4m3fn", x.device),
+        # The column-major layout is stored with 4 * ceil(T / 4) rows and returned as a strided view
+        OutputSpec(sf_storage_shape(t, h, arguments["y_sf_layout"]), "int16", x.device),
     )
     attributes = {
         native: arguments[name]
@@ -125,13 +173,20 @@ def validate_values(arguments):
     scale = arguments["hc_post_scale"]
     if type(scale) not in (int, float) or not _finite(scale):
         raise ValueError("hc_post_scale must be a finite number")
+    scale = arguments["rmsnorm_scale"]
+    if type(scale) not in (int, float) or not _finite(scale):
+        raise ValueError("rmsnorm_scale must be a finite number")
 
 
 def _finite(value):
     return value == value and value not in (float("inf"), float("-inf"))
 
 
-OUTPUT_NAMES = ("new_residual", "new_post_mix", "new_comb_res_mix", "y", "new_previous_mix")
+OUTPUT_NAMES = ("new_residual", "new_post_mix", "new_comb_res_mix", "y", "new_previous_mix", "y_fp8",
+                "y_sf")
+# The out schema has a bool named y_fp8. Give the tensor a distinct keyword so both
+# survive the conversion of positional arguments into the execution dictionary.
+_TORCH_OUT_NAMES = tuple("y_fp8_out" if name == "y_fp8" else name for name in OUTPUT_NAMES)
 # The schemas of the two Torch entries. They are the ones the framework derives from a logical schema:
 # the attributes as positional parameters with their defaults, the framework's two selection
 # parameters as keywords, and for the out variant the outputs after the inputs
@@ -153,6 +208,10 @@ _TORCH_ATTRIBUTES = (
     "float hc_pre_eps=0.0003",
     "float hc_post_scale=1.25",
     "float sinkhorn_eps=2e-06",
+    "float rmsnorm_scale=1.0",
+    'str y_sf_layout="row"',
+    "bool y_bf16=True",
+    "bool y_fp8=True",
 )
 _TORCH_OUTPUTS = (
     "Tensor(a!) new_residual",
@@ -160,10 +219,13 @@ _TORCH_OUTPUTS = (
     "Tensor(c!) new_comb_res_mix",
     "Tensor(d!) y",
     "Tensor(e!) new_previous_mix",
+    "Tensor(f!) y_fp8_out",
+    "Tensor(g!) y_sf",
 )
-TORCH_SCHEMA = "(%s, %s, *, str? backend=None, str? kernel_id=None) -> (Tensor, Tensor, Tensor, Tensor, Tensor)" % (
+TORCH_SCHEMA = "(%s, %s, *, str? backend=None, str? kernel_id=None) -> (%s)" % (
     ", ".join(_TORCH_INPUTS),
     ", ".join(_TORCH_ATTRIBUTES),
+    ", ".join(["Tensor"] * len(_TORCH_OUTPUTS)),
 )
 TORCH_SCHEMA_OUT = "(%s, %s, %s, *, str? backend=None, str? kernel_id=None) -> ()" % (
     ", ".join(_TORCH_INPUTS),
@@ -200,14 +262,43 @@ def _execute(arguments):
     from flashinfer import config
     from flashinfer.operators import runtime
 
-    if arguments["backend"] is None and arguments["kernel_id"] is None and not config.jit_disabled():
+    package_forced = arguments["backend"] is not None or arguments["kernel_id"] is not None or config.jit_disabled()
+    if package_forced and (arguments["y_sf_layout"] == "col" or arguments["y_bf16"] is False
+                           or arguments["y_fp8"] is False):
+        raise ValueError(
+            "the operator package stores the scale factors row-major only and always stores y as BF16 "
+            "and as FP8: y_sf_layout='col', y_bf16=False and y_fp8=False need the kernel compiled at "
+            "run time, which is off "
+            "(FLASHINFER_NPU_JIT_DISABLE, backend or kernel_id)")
+    if not package_forced:
         OPERATOR.validate_values(arguments)
         tensors, invocation = runtime.metadata(OP, arguments, check_layouts=True)
         outputs = tuple(tensors[len(invocation.inputs) :]) if arguments["out"] is not None else None
         result = _shape_jit(invocation.inputs, {name: arguments[name] for name in PUBLIC_ATTRIBUTE_NAMES}, outputs)
         if result is not None:
-            return tuple(result)
+            return _sf_view_of(tuple(result), arguments)
     return runtime.execute(OP, arguments)
+
+
+def _sf_view_of(outputs, arguments):
+    """The column-major scale factors are returned as the strided view of their storage."""
+    if arguments["y_sf_layout"] != "col":
+        return outputs
+    tokens, hidden = arguments["x"].shape
+    return tuple(outputs[:-1]) + (sf_view(tokens, hidden, outputs[-1]),)
+
+
+def _register_torch_entries():
+    """Register the Torch entries of the operators of the repository, once."""
+    from flashinfer.aclnn._ops import ensure_registered
+
+    ensure_registered()
+
+
+# A Torch compiler runs this function while it traces a call of the public entry, so that the Torch entry of
+# the operator exists when the compiler meets it, and does not trace into it: the registration takes a lock,
+# which a compiler cannot trace.
+_register_torch_entries._dynamo_marked_constant = True
 
 
 def mega_mhc_deep_gemm(
@@ -227,14 +318,24 @@ def mega_mhc_deep_gemm(
     hc_pre_eps=3e-4,
     hc_post_scale=1.25,
     sinkhorn_eps=2e-6,
+    rmsnorm_scale=1.0,
+    y_sf_layout="row",
+    y_bf16=True,
+    y_fp8=True,
     out=None,
     backend=None,
     kernel_id=None,
 ):
     """The mHC layer of DeepSeek-V4 for ``x`` and the four residual streams ``residual``.
 
-    Returns ``new_residual, new_post_mix, new_comb_res_mix, y, new_previous_mix``. ``out`` may give the
-    five output tensors to write instead; ``backend`` and ``kernel_id`` select an implementation of the
+    Returns ``new_residual, new_post_mix, new_comb_res_mix, y, new_previous_mix, y_fp8, y_sf``:
+    ``y_fp8`` is ``y`` quantized to FP8 and ``y_sf`` holds its scale factors, in the layout
+    ``y_sf_layout`` selects. With ``y_bf16=False`` the kernel skips its final store of ``y``; the other
+    six outputs are the same. ``y`` is still the buffer in which the main loop passes the mixed new
+    residual to the final normalization, so it does not hold the output afterwards. With ``y_fp8=False``
+    the kernel skips the quantization: the first five outputs are the same, and the returned ``y_fp8``
+    and ``y_sf`` are not written. The two cannot both be ``False``. ``out`` may give the
+    seven output tensors to write instead; ``backend`` and ``kernel_id`` select an implementation of the
     operator package and bypass the kernel compiled at run time.
     """
     arguments = dict(
@@ -256,10 +357,31 @@ def mega_mhc_deep_gemm(
                 hc_pre_eps,
                 hc_post_scale,
                 sinkhorn_eps,
+                rmsnorm_scale,
+                y_sf_layout,
+                y_bf16,
+                y_fp8,
             ),
         )
     )
     arguments.update(out=out, backend=backend, kernel_id=kernel_id)
+    import torch
+
+    if torch.compiler.is_compiling():
+        # A Torch compiler cannot trace the kernel compiled at run time, which looks for files and asks the
+        # device for its properties. The Torch registration of the operator has an implementation for the
+        # fake tensors of a compiled graph; when the graph runs, it takes the same path as this function.
+        _register_torch_entries()
+        values = [arguments[name] for name in PUBLIC_INPUT_NAMES + PUBLIC_ATTRIBUTE_NAMES]
+        if out is None:
+            return torch.ops.flashinfer.mega_mhc_deep_gemm(
+                *values, backend=backend, kernel_id=kernel_id
+            )
+        torch.ops.flashinfer.mega_mhc_deep_gemm_out(
+            *values[: len(PUBLIC_INPUT_NAMES)], *out, *values[len(PUBLIC_INPUT_NAMES) :],
+            backend=backend, kernel_id=kernel_id
+        )
+        return tuple(out)
     return _execute(arguments)
 
 
@@ -267,7 +389,7 @@ def torch_declarations():
     from flashinfer.jit.torch_library import AscendCOp
 
     def arguments_of(out_variant, *args, **kwargs):
-        names = PUBLIC_INPUT_NAMES + (OUTPUT_NAMES if out_variant else ()) + PUBLIC_ATTRIBUTE_NAMES
+        names = PUBLIC_INPUT_NAMES + (_TORCH_OUT_NAMES if out_variant else ()) + PUBLIC_ATTRIBUTE_NAMES
         # Torch passes the attributes that are left at their default values to no Python function
         values = list(args) + [kwargs.pop(name, ATTRIBUTE_DEFAULTS[name]) for name in names[len(args) :]]
         if kwargs.keys() - {"backend", "kernel_id"} or len(values) != len(names):
@@ -281,7 +403,7 @@ def torch_declarations():
 
     def device_out(*args, **kwargs):
         arguments = arguments_of(True, *args, **kwargs)
-        arguments["out"] = tuple(arguments.pop(name) for name in OUTPUT_NAMES)
+        arguments["out"] = tuple(arguments.pop(name) for name in _TORCH_OUT_NAMES)
         _execute(arguments)
 
     def meta(*args, **kwargs):
@@ -292,7 +414,7 @@ def torch_declarations():
     return (
         AscendCOp("flashinfer::mega_mhc_deep_gemm", TORCH_SCHEMA, device, meta),
         AscendCOp(
-            "flashinfer::mega_mhc_deep_gemm_out", TORCH_SCHEMA_OUT, device_out, lambda *a, **k: None, OUTPUT_NAMES
+            "flashinfer::mega_mhc_deep_gemm_out", TORCH_SCHEMA_OUT, device_out, lambda *a, **k: None, _TORCH_OUT_NAMES
         ),
     )
 
@@ -321,6 +443,8 @@ OPERATOR = OperatorDefinition(
         ("T", "R", "R"),
         ("T", "H"),
         ("T", "R"),
+        ("T", "H"),
+        ("T", "H64"),
     ),
     description=(
         "Mix four residual streams, update the pre/post/combination mix "

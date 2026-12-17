@@ -44,13 +44,19 @@ ATTRIBUTES = (
                        minimum=-FLOAT_MAX, maximum=FLOAT_MAX),
     AttributeParameter(name="sinkhornEps", dtype="float64", default=ATTRIBUTE_DEFAULTS["sinkhorn_eps"],
                        minimum=0.0, maximum=FLOAT_MAX),
+    AttributeParameter(name="rmsnormScale", dtype="float64", default=ATTRIBUTE_DEFAULTS["rmsnorm_scale"],
+                       minimum=-FLOAT_MAX, maximum=FLOAT_MAX),
+    AttributeParameter(name="ySfLayout", dtype="string", default=ATTRIBUTE_DEFAULTS["y_sf_layout"]),
+    AttributeParameter(name="yBf16", dtype="bool", default=ATTRIBUTE_DEFAULTS["y_bf16"]),
+    AttributeParameter(name="yFp8", dtype="bool", default=ATTRIBUTE_DEFAULTS["y_fp8"]),
 )
 
-# Inputs followed by the five outputs, in NativeBinding order.
+# Inputs followed by the seven outputs, in NativeBinding order.
 DTYPE_SIGNATURE = (
     "bfloat16", "bfloat16", "float32", "float32", "float32", "float32",
     "float32", "float32", "bfloat16",
     "bfloat16", "float32", "float32", "bfloat16", "float32",
+    "float8_e4m3fn", "int16",
 )
 
 # The workspace holds the FP32 partial sums of the Cube cores: 26 values per
@@ -70,15 +76,17 @@ IMPLEMENTATION = AscendCImplementation(
             "MF": DimRange(MF, MF),
             "THREE": DimRange(3, 3),
             "C": DimRange(STREAMS * HIDDEN_MIN, STREAMS * HIDDEN_MAX, STREAMS * HIDDEN_STEP),
+            # The scale factors of the FP8 output: one row of H / 64 words per token
+            "H64": DimRange(HIDDEN_MIN // 64, HIDDEN_MAX // 64, HIDDEN_STEP // 64),
         },
-        dtypes=("bfloat16", "float32"),
+        dtypes=("bfloat16", "float32", "float8_e4m3fn", "int16"),
         soc_models=("Ascend950",),
         physical_layouts=("ND",),
         specializations=(("tensor_contract", ("supported",)),),
         cases=(CapabilityCase(
             name="mhc_mega_mhc_deep_gemm",
             dtype_signatures=(DTYPE_SIGNATURE,),
-            compute_dtypes=("float32",),
+            compute_dtypes=("float32", "float8_e4m3fn"),
             accumulator_dtypes=("float32",),
         ),),
         contiguous=True,
@@ -114,6 +122,8 @@ IMPLEMENTATION = AscendCImplementation(
             TensorParameter(name="new_comb_res_mix", role="output", dtype="float32", shape=("T", "R", "R")),
             TensorParameter(name="y", role="output", dtype="bfloat16", shape=("T", "H")),
             TensorParameter(name="new_previous_mix", role="output", dtype="float32", shape=("T", "R")),
+            TensorParameter(name="y_fp8", role="output", dtype="float8_e4m3fn", shape=("T", "H")),
+            TensorParameter(name="y_sf", role="output", dtype="int16", shape=("T", "H64")),
         ),
         dimensions=(
             ShapeConstraint(name="T", minimum=1, maximum=MAX_TOKENS),
@@ -124,6 +134,8 @@ IMPLEMENTATION = AscendCImplementation(
             ShapeConstraint(name="THREE", minimum=3, maximum=3),
             ShapeConstraint(name="C", minimum=STREAMS * HIDDEN_MIN, maximum=STREAMS * HIDDEN_MAX,
                             multiple_of=STREAMS * HIDDEN_STEP),
+            ShapeConstraint(name="H64", minimum=HIDDEN_MIN // 64, maximum=HIDDEN_MAX // 64,
+                            multiple_of=HIDDEN_STEP // 64),
         ),
         dtype_signatures=(DTYPE_SIGNATURE,),
         attributes=ATTRIBUTES,

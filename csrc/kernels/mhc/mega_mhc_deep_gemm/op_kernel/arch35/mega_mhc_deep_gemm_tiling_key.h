@@ -29,13 +29,8 @@ static_assert(mega_mhc_deep_gemm::kNumKernelVariants <= MEGA_MHC_DEEP_GEMM_VARIA
               "the table of the kernel variants exceeds the range of the tiling key");
 
 ASCENDC_TPL_ARGS_DECL(FiMegaMhcDeepGemm,
-    ASCENDC_TPL_UINT_DECL(Variant, ASCENDC_TPL_10_BW, ASCENDC_TPL_UI_RANGE, 1, 0, 1023)
-);
+                      ASCENDC_TPL_UINT_DECL(Variant, ASCENDC_TPL_10_BW, ASCENDC_TPL_UI_RANGE, 1, 0, 1023));
 
-ASCENDC_TPL_SEL(
-    ASCENDC_TPL_ARGS_SEL(
-        ASCENDC_TPL_UINT_SEL(Variant, ASCENDC_TPL_UI_RANGE, 1, 0, 1023)
-    ),
-);
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(ASCENDC_TPL_UINT_SEL(Variant, ASCENDC_TPL_UI_RANGE, 1, 0, 1023)), );
 
-#endif // __MEGA_MHC_DEEP_GEMM_TILING_KEY_H__
+#endif  // __MEGA_MHC_DEEP_GEMM_TILING_KEY_H__

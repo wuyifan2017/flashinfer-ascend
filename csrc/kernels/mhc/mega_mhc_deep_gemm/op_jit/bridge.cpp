@@ -114,20 +114,22 @@ Plan make_plan(uint32_t tokens, uint32_t hidden, uint32_t num_cores)
     return plan;
 }
 
-std::string kernel_source(const Plan& plan, uint32_t hidden)
+std::string kernel_source(const Plan& plan, uint32_t hidden, bool sf_row_major, bool store_bf16, bool store_fp8)
 {
     // The template arguments follow the declaration of mega_mhc_kernel; the ones that are the same for
-    // every shape are written out (no scale factors, y is stored as BF16 and not as FP8, Norm/Quant is
-    // not split over the Vector cores)
+    // every shape are written out (whether y is stored as BF16 and as FP8, and the layout of the scale
+    // factors of the FP8 output, are the arguments in between; Norm/Quant is not split over the Vector cores)
     return std::format(R"(
 #include <deep_gemm/mega_mhc.hpp>
 static void __instantiate() {{
     auto p = reinterpret_cast<void*>(&deep_gemm::mega_mhc::mega_mhc_kernel<
-        {}, {}, {}, {}, {}, false, true, false, {}, {}, {}, false, {}, {}, {}, {}>);
+        {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}>);
 }}
 )",
                        plan.geometry.num_ai_cores, plan.geometry.cores_per_split(), Geo::kNumRoutes * hidden,
-                       plan.norm_block_h, plan.stages, plan.epilogue_block_m, plan.mix_on_tail ? 1 : 0, plan.block_m,
+                       plan.norm_block_h, plan.stages, sf_row_major ? 1 : 0, store_bf16 ? 1 : 0, store_fp8 ? 1 : 0,
+                       plan.epilogue_block_m,
+                       plan.mix_on_tail ? 1 : 0, plan.block_m,
                        plan.full_m_blocks ? 1 : 0, plan.keep_last_chunks, plan.residual_l2_mode, plan.x_l2_mode);
 }
 
@@ -179,9 +181,17 @@ py::tuple launch_kernel(const at::Tensor& x, const at::Tensor& residual, const a
                         const at::Tensor& post_mix, const at::Tensor& comb_res_mix, const at::Tensor& fn,
                         const at::Tensor& mix_scales, const at::Tensor& mix_bases, const at::Tensor& rmsnorm_weight,
                         int64_t sinkhorn_iters, double rmsnorm_eps, double hc_norm_eps, double hc_pre_eps,
-                        double hc_post_scale, double sinkhorn_eps,
+                        double hc_post_scale, double sinkhorn_eps, double rmsnorm_scale,
+                        const std::string& y_sf_layout, bool y_bf16, bool store_y_fp8,
                         const std::optional<std::vector<at::Tensor>>& outputs)
 {
+    TORCH_CHECK(y_sf_layout == "row" || y_sf_layout == "col", "y_sf_layout must be 'row' or 'col'");
+    const bool sf_row_major = y_sf_layout == "row";
+    // Without the final store of y the kernel only quantizes y; y remains the buffer of the mixed new
+    // residual that the final normalization reads. Without the FP8 output it only normalizes y.
+    const bool store_bf16 = y_bf16;
+    const bool store_fp8 = store_y_fp8;
+    TORCH_CHECK(store_bf16 || store_fp8, "y_bf16 and y_fp8 cannot both be false");
     TORCH_CHECK(x.dim() == 2 && x.size(0) > 0 && x.size(1) > 0, "x requires positive [T, H] dimensions");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16 && residual.scalar_type() == at::kBFloat16 &&
                     rmsnorm_weight.scalar_type() == at::kBFloat16,
@@ -205,11 +215,13 @@ py::tuple launch_kernel(const at::Tensor& x, const at::Tensor& residual, const a
     TORCH_CHECK(properties.num_vec_cores == 2 * properties.num_cube_cores,
                 "the device has to pair every Cube core with two Vector cores");
     const Plan plan = make_plan(tokens, hidden, properties.num_cube_cores);
-    const auto kernel = runtime.compile("mega_mhc_deep_gemm", kernel_source(plan, hidden), {.optimize_level = "3"});
+    const auto kernel =
+        runtime.compile(
+            "mega_mhc_deep_gemm", kernel_source(plan, hidden, sf_row_major, store_bf16, store_fp8), {.optimize_level = "3"});
 
     // The outputs in the order of the operator; allocated here unless the caller supplies them
     const bool supplied = outputs.has_value();
-    TORCH_CHECK(!supplied || outputs->size() == 5, "five output tensors are required");
+    TORCH_CHECK(!supplied || outputs->size() == 7, "seven output tensors are required");
     const at::TensorOptions bf16 = x.options();
     const at::TensorOptions fp32 = at::TensorOptions().dtype(at::kFloat).device(x.device());
     at::Tensor new_residual = supplied ? outputs->at(0) : at::empty({tokens, routes, hidden}, bf16);
@@ -217,18 +229,26 @@ py::tuple launch_kernel(const at::Tensor& x, const at::Tensor& residual, const a
     at::Tensor new_comb_res_mix = supplied ? outputs->at(2) : at::empty({tokens, routes, routes}, fp32);
     at::Tensor y = supplied ? outputs->at(3) : at::empty({tokens, hidden}, bf16);
     at::Tensor new_previous_mix = supplied ? outputs->at(4) : at::empty({tokens, routes}, fp32);
+    // The scale factors of the column-major layout need a column stride that is a multiple of four;
+    // the row-major layout stores exactly one row per token
+    const uint32_t sf_rows = sf_row_major ? tokens : (tokens + 3U) / 4U * 4U;
+    at::Tensor y_fp8 =
+        supplied ? outputs->at(5) : at::empty({tokens, hidden}, x.options().dtype(at::kFloat8_e4m3fn));
+    at::Tensor y_sf = supplied ? outputs->at(6) : at::empty({sf_rows, hidden / 64U}, x.options().dtype(at::kShort));
     if (supplied) {
         TORCH_CHECK(new_residual.scalar_type() == at::kBFloat16 && y.scalar_type() == at::kBFloat16 &&
+                        y_fp8.scalar_type() == at::kFloat8_e4m3fn && y_sf.scalar_type() == at::kShort &&
                         new_post_mix.scalar_type() == at::kFloat && new_comb_res_mix.scalar_type() == at::kFloat &&
                         new_previous_mix.scalar_type() == at::kFloat && new_residual.is_contiguous() &&
                         new_post_mix.is_contiguous() && new_comb_res_mix.is_contiguous() && y.is_contiguous() &&
-                        new_previous_mix.is_contiguous(),
+                        new_previous_mix.is_contiguous() && y_fp8.is_contiguous() && y_sf.is_contiguous(),
                     "the output tensors must be contiguous with the dtypes of the operator");
     }
 
     const auto address = [](const at::Tensor& tensor) { return reinterpret_cast<uintptr_t>(tensor.data_ptr()); };
-    // The arguments of the kernel in the form of the operator's entry; the FP8 output and its scale
-    // factors are not stored, so their pointers stay empty
+    // The arguments of the kernel in the form of the operator's entry; the scale factors are row-major
+    // with the stride of a row, or column-major with the stride of a padded column. Without the FP8 output
+    // the kernel gets no addresses for it, as in DeepGEMM, and the returned tensors stay unwritten.
     const KernelArgs args{
         .gm_residual = {routes * hidden, address(residual)},
         .gm_fn = {routes * hidden, address(fn)},
@@ -239,11 +259,11 @@ py::tuple launch_kernel(const at::Tensor& x, const at::Tensor& residual, const a
                 .weight = {hidden, address(rmsnorm_weight)},
                 .new_residual = {routes * hidden, address(new_residual)},
                 .eps = static_cast<float>(rmsnorm_eps),
-                .scale = 1.0f,
+                .scale = static_cast<float>(rmsnorm_scale),
                 .y_bf16 = {hidden, address(y)},
-                .y_fp8 = {hidden, 0},
-                .y_sf = {hidden / 64, 0},
-                .y_sf_stride = 0,
+                .y_fp8 = {hidden, store_fp8 ? address(y_fp8) : 0U},
+                .y_sf = {hidden / 64, store_fp8 ? address(y_sf) : 0U},
+                .y_sf_stride = sf_row_major ? hidden / 64U : sf_rows,
             },
         .gm_layer_input = {hidden, address(x)},
         .gm_shifted_prev_mix = {routes, address(previous_mix)},
@@ -269,7 +289,7 @@ py::tuple launch_kernel(const at::Tensor& x, const at::Tensor& residual, const a
         .num_blocks = static_cast<int>(plan.geometry.num_ai_cores),
     };
     deep_gemm::launch_replicated(runtime, kernel, options, args);
-    return py::make_tuple(new_residual, new_post_mix, new_comb_res_mix, y, new_previous_mix);
+    return py::make_tuple(new_residual, new_post_mix, new_comb_res_mix, y, new_previous_mix, y_fp8, y_sf);
 }
 
 // The Python class of the unavailability, and the two functions Python calls. The unavailability is raised
@@ -296,12 +316,14 @@ py::tuple launch(const at::Tensor& x, const at::Tensor& residual, const at::Tens
                  const at::Tensor& post_mix, const at::Tensor& comb_res_mix, const at::Tensor& fn,
                  const at::Tensor& mix_scales, const at::Tensor& mix_bases, const at::Tensor& rmsnorm_weight,
                  int64_t sinkhorn_iters, double rmsnorm_eps, double hc_norm_eps, double hc_pre_eps,
-                 double hc_post_scale, double sinkhorn_eps, const std::optional<std::vector<at::Tensor>>& outputs)
+                 double hc_post_scale, double sinkhorn_eps, double rmsnorm_scale, const std::string& y_sf_layout,
+                 bool y_bf16, bool store_y_fp8,
+                 const std::optional<std::vector<at::Tensor>>& outputs)
 {
     try {
         return launch_kernel(x, residual, previous_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
                              rmsnorm_weight, sinkhorn_iters, rmsnorm_eps, hc_norm_eps, hc_pre_eps, hc_post_scale,
-                             sinkhorn_eps, outputs);
+                             sinkhorn_eps, rmsnorm_scale, y_sf_layout, y_bf16, store_y_fp8, outputs);
     } catch (const JitUnavailable& error) {
         raise_unavailable(error);
     }
@@ -318,6 +340,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module)
     module.def("launch", &launch, py::arg("x"), py::arg("residual"), py::arg("previous_mix"), py::arg("post_mix"),
                py::arg("comb_res_mix"), py::arg("fn"), py::arg("mix_scales"), py::arg("mix_bases"),
                py::arg("rmsnorm_weight"), py::arg("sinkhorn_iters"), py::arg("rmsnorm_eps"), py::arg("hc_norm_eps"),
-               py::arg("hc_pre_eps"), py::arg("hc_post_scale"), py::arg("sinkhorn_eps"),
-               py::arg("outputs") = py::none());
+               py::arg("hc_pre_eps"), py::arg("hc_post_scale"), py::arg("sinkhorn_eps"), py::arg("rmsnorm_scale"),
+               py::arg("y_sf_layout"), py::arg("y_bf16"), py::arg("y_fp8"), py::arg("outputs") = py::none());
 }
